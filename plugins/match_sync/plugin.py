@@ -25,23 +25,12 @@ def _version() -> str:
         return ""
 
 
-class EntryButton(QToolButton):
-    """Use the original horizontal entry and a separate portrait icon."""
+class WorkspaceButton(QToolButton):
+    """The host owns placement, pinning and orientation in the function center."""
     def __init__(self, sidebar, action):
         super().__init__(sidebar)
-        self.sidebar = sidebar
-        self._top = None
-        self._mode = False
-        self._closing = False
-        self._compact_width = 0
-        self._paint_width = None
-        self._stretch = QVariantAnimation(self)
-        self._stretch.setDuration(160)
-        self._stretch.setEasingCurve(getattr(motion, 'THEME_WAVE_EASING', QEasingCurve.OutCubic))
-        self._stretch.valueChanged.connect(self._stretch_frame)
-        self._stretch.finished.connect(self._stretch_finished)
         self.setDefaultAction(action)
-        action.setToolTip("比赛二路：开启或关闭比赛二路模式")
+        action.setToolTip("比赛二路同步：开启或关闭比赛二路模式")
         self.setAccessibleName("比赛二路")
         pixmap = QPixmap(36, 36)
         pixmap.setDevicePixelRatio(2)
@@ -54,6 +43,23 @@ class EntryButton(QToolButton):
         painter.end()
         action.setIcon(QIcon(pixmap))
         self.setIconSize(QSize(18, 18))
+
+
+class EntryButton(WorkspaceButton):
+    """Legacy sidebar without a function center."""
+    def __init__(self, sidebar, action):
+        super().__init__(sidebar, action)
+        self.sidebar = sidebar
+        self._top = None
+        self._mode = False
+        self._closing = False
+        self._compact_width = 0
+        self._paint_width = None
+        self._stretch = QVariantAnimation(self)
+        self._stretch.setDuration(160)
+        self._stretch.setEasingCurve(getattr(motion, 'THEME_WAVE_EASING', QEasingCurve.OutCubic))
+        self._stretch.valueChanged.connect(self._stretch_frame)
+        self._stretch.finished.connect(self._stretch_finished)
         self._placement = QTimer(self)
         self._placement.setSingleShot(True)
         self._placement.timeout.connect(self._place)
@@ -188,12 +194,28 @@ class MatchSyncPlugin(api.Plugin):
         self.context = context
         host = context.window
         sidebar = getattr(host, "sidebar", None)
-        if hasattr(host, "_content") and hasattr(sidebar, "tool_row"):
+        register = getattr(context, "register_workspace_control", None)
+        modern = callable(register) and getattr(sidebar, "workspace_controls", None) is not None
+        legacy = hasattr(sidebar, "tool_row") and hasattr(sidebar, "layout_button")
+        location = "直播画面右键菜单"
+        if hasattr(host, "_content") and (modern or legacy):
             self.button = QAction("比赛二路", host)
             self.button.setCheckable(True)
             self.button.toggled.connect(self.set_enabled)
-            self.entry = EntryButton(sidebar, self.button)
-        context.log(f"比赛二路同步 {_version()} 已就绪；点击关注栏「比赛二路」入口开启")
+            if modern:
+                entry = WorkspaceButton(sidebar, self.button)
+                if register("entry", entry, priority=20):
+                    self.entry = entry
+                    location = "功能中心 → 比赛二路"
+                else:
+                    entry.deleteLater()
+            if self.entry is None and legacy:
+                self.entry = EntryButton(sidebar, self.button)
+                location = "关注栏 → 比赛二路"
+            if self.entry is None:
+                self.button.deleteLater()
+                self.button = None
+        context.log(f"比赛二路同步 {_version()} 已就绪；入口在{location}")
 
     def on_event(self, event, payload):
         if event == api.EVENT_STREAM_RESOLVED:
@@ -223,12 +245,13 @@ class MatchSyncPlugin(api.Plugin):
             self.viewer.close()
 
     def _closed(self):
-        if self.entry is not None:
+        if isinstance(self.entry, EntryButton):
             self.entry.set_mode(False)
         if self.button is not None:
             self.button.blockSignals(True)
             self.button.setChecked(False)
             self.button.blockSignals(False)
+            self.entry.setChecked(False)
 
     def open_viewer(self, room):
         if self.viewer is None:
@@ -240,7 +263,7 @@ class MatchSyncPlugin(api.Plugin):
             self.viewer.add_room(str(room["room_id"]), {"alias": room.get("uname") or ""})
         self.viewer.show()
         self.viewer.raise_()
-        if self.entry is not None:
+        if isinstance(self.entry, EntryButton):
             self.entry.set_mode(True)
         if self.button is not None and self.viewer.rows and not self.viewer.running:
             self.viewer.toggle_running()
@@ -251,7 +274,10 @@ class MatchSyncPlugin(api.Plugin):
         if self.viewer is not None:
             self.viewer.close()
         if self.entry is not None:
-            self.entry.detach()
+            if isinstance(self.entry, EntryButton):
+                self.entry.detach()
+            else:
+                self.context.unregister_workspace_control("entry")
             self.entry = None
             self.button.deleteLater()
             self.button = None

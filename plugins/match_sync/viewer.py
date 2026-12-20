@@ -1748,7 +1748,7 @@ class Viewer(QDialog):
         self._split_settle.setSingleShot(True)
         self._split_settle.setInterval(220)
         self._split_settle.timeout.connect(self._split_settled)
-        QTimer.singleShot(0, self._apply_panel_width)
+        QTimer.singleShot(0, self, self._apply_panel_width)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(split)
@@ -1952,7 +1952,8 @@ class Viewer(QDialog):
                     # size hint and yanks the splitter handle away from the cursor.
                     self._bottom_relayout_pending = True
                 else:
-                    QTimer.singleShot(0, self._layout_restore_control)
+                    # Drop the queued resize if the host unloads the tile first.
+                    QTimer.singleShot(0, self.picture, self._layout_restore_control)
             if self.embedded and watched is self.parentWidget():
                 self.setGeometry(watched.rect())
         elif kind == QEvent.FocusIn:
@@ -4235,7 +4236,7 @@ class Viewer(QDialog):
             except Exception as error:
                 self._auto_pip_log(f"缩略图失败：{error!r}")
         if left > 1:
-            QTimer.singleShot(140, lambda: self._auto_grab_frames(row, frames, left - 1, token))
+            QTimer.singleShot(140, self, lambda: self._auto_grab_frames(row, frames, left - 1, token))
             return
         self._auto_pip_crop_for(row, frames=frames)
 

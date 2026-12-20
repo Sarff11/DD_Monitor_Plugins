@@ -20,6 +20,7 @@
 
 | 版本 | 本地说明 | GitHub 来源 |
 | --- | --- | --- |
+| 2.0r9 | [2.0r9](RELEASE-match-sync-v2.0r9.md) | 功能中心入口修复，待实机重启验收 |
 | 2.0r8 | [2.0r8](RELEASE-match-sync-v2.0r8.md) | 本地测试包，待实机验收 |
 | 2.0r7 | [2.0r7](RELEASE-match-sync-v2.0r7.md) | 待维护者实测后发布 |
 | 2.0r6 | [2.0r6](RELEASE-match-sync-v2.0r6.md) | 待维护者实测后发布 |
