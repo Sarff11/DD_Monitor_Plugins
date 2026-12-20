@@ -134,6 +134,33 @@ class GeometryTests(unittest.TestCase):
     def test_the_cascades_are_optional(self):
         self.assertIsInstance(AUTOCROP.available(), bool)
 
+    def test_host_model_without_haar_ignores_scoreboard_and_title_strip(self):
+        gray = picture(960, 540, (800, 138, 160, 135), level=210)
+        gray[273:299, 800:] = 10
+        gray[299:, 800:] = 140
+        detector = mock.Mock()
+        detector.detect.return_value = (1, np.array([[861, 179, 34, 43], [25, 313, 14, 17]]))
+        with mock.patch.object(AUTOCROP, "_model", detector), \
+                mock.patch.object(AUTOCROP, "_cascades", side_effect=AssertionError):
+            self.assertEqual(len(AUTOCROP._faces(gray)), 1)
+            rect, confidence = AUTOCROP.detect([gray] * 3)
+        self.assertGreater(overlap(rect, (800/960, 138/540, 160/960, 135/540)), .9)
+        self.assertEqual(confidence, 1.)
+
+    def test_shared_broadcast_face_is_not_a_commentator(self):
+        gray = picture(960, 540, (350, 410, 180, 110))
+        with mock.patch.object(AUTOCROP, "_model", mock.Mock()), \
+                mock.patch.object(AUTOCROP, "_faces", return_value=[(430, 450, 31, 36)]):
+            self.assertEqual(AUTOCROP.detect([gray] * 3, reference=gray), (None, 0.))
+
+    def test_first_acquisition_and_later_move_have_different_confirmation_rules(self):
+        left, right = (.05, .2, .2, .3), (.8, .2, .2, .3)
+        self.assertEqual(AUTOCROP.stable_change(AUTOCROP.FULL, None, left, 2/3), (left, None))
+        self.assertEqual(AUTOCROP.stable_change(left, None, right, 1.), (None, right))
+        moved, pending = AUTOCROP.stable_change(left, right, right, 1.)
+        np.testing.assert_allclose(moved, right, atol=1e-9)
+        self.assertIsNone(pending)
+
 
 if __name__ == "__main__":
     unittest.main()

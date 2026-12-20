@@ -186,10 +186,10 @@ class ViewerWiringTests(unittest.TestCase):
 
     def test_the_crop_comes_from_the_dialog_or_the_detector(self):
         for text in ('self.pip_crop_button.clicked.connect(self._pip_crop_clicked)',
-                     'self.pip_auto_button.clicked.connect(self._auto_pip_crop_clicked)',
+                     'self.track_check.toggled.connect(self._track_changed)',
                      'row.pip_crop = rect', 'self._keep_pip_centre(previous, rect)',
-                     'rect, _score = detect_auto_crop(frames, faces=True)',
-                     'row.pip_crop = clamp_auto_crop(rect)'):
+                     'result = detect_auto_crop(frames, reference=reference)',
+                     'stable_change(row.pip_crop, self.track_pending, *result)'):
             with self.subTest(text=text):
                 self.assertIn(text, self.source)
         for stale in ('snap_gray', '_snap_selection', 'detect_best', 'pip_follow', 'pip_follower',
@@ -198,10 +198,10 @@ class ViewerWiringTests(unittest.TestCase):
                 self.assertNotIn(stale, self.source)
 
     def test_the_automatic_crop_keeps_the_inset_centre_too(self):
-        start = self.source.index('def _auto_pip_crop_for')
+        start = self.source.index('def _tracking_finished')
         end = self.source.index('def _pip_crop_clicked', start)
         body = self.source[start:end]
-        for text in ('previous = tuple(row.pip_crop)', 'self._keep_pip_centre(previous, row.pip_crop)',
+        for text in ('row.pip_crop = rect', 'self._keep_pip_centre(row.pip_crop, rect)',
                      'self._sync_pip_geometry()'):
             with self.subTest(text=text):
                 self.assertIn(text, body)
@@ -241,7 +241,7 @@ class ViewerWiringTests(unittest.TestCase):
         self.assertIn('preferences.get("pip_crop"', self.source)
 
     def test_viewer_settings_round_trip(self):
-        for text in ('self.pip_check = QCheckBox("画中画")', 'self.pip_crop_button = QPushButton("框选画面")',
+        for text in ('self.pip_check = QCheckBox("画中画")', 'self.pip_crop_button = QPushButton("手动框选")',
                      'def _render_pip', 'def _pip_crop_clicked', 'def pip_active_room',
                      'self.context.set_setting("pip"', 'self._update_pip_choices()'):
             with self.subTest(text=text):
@@ -271,128 +271,12 @@ class ViewerWiringTests(unittest.TestCase):
         self.assertIn('self._status_says(f"主画面：', self.source)
 
     def test_the_detector_reads_the_frame_the_inset_shows(self):
-        for text in ("self.pip_stamp = ('', 0.0)",
-                     'self.pip_stamp = (room_id, timestamp)',
-                     'room_id, shown = self.pip_stamp',
-                     'timestamp = shown - back'):
+        for text in ('self.canvas.set_pip(picture)',
+                     'self._sample_camera(row)',
+                     'self._pip_thumb(self.canvas.pip_image)',
+                     'self.canvas.pip_key == self.track_key'):
             with self.subTest(text=text):
                 self.assertIn(text, self.source)
-
-
-class AutoCropPathTests(unittest.TestCase):
-    """Runs the real Viewer wiring on a bare instance, with Qt offscreen."""
-
-    @classmethod
-    def setUpClass(cls):
-        try:
-            import match_sync.viewer as module
-        except Exception as error:  # the host or Qt is not installed here
-            raise unittest.SkipTest(f"viewer unavailable: {error}")
-        cls.module = module
-
-    def _viewer(self, grab):
-        module = self.module
-        viewer = module.Viewer.__new__(module.Viewer)
-        image = module.QImage(320, 180, module.QImage.Format_RGB32)
-        image.fill(0x204060)
-        viewer.canvas = types.SimpleNamespace(pip_image=image, image_rect=module.QRect(0, 0, 1600, 900))
-        thumbs = [viewer._pip_thumb(image), viewer._pip_thumb(image)]
-        viewer._pip_frames = lambda row: list(thumbs)
-        viewer.pip_rect = (0.10, 0.10, 0.30, 0.30)
-        viewer.pip_stamp = ('', 0.0)
-        viewer.pip_active_room = lambda: ''
-        viewer.live_clock = lambda: 0.0
-        viewer.shifts = lambda: {}
-        viewer._grab_picture = grab
-        viewer.pip_enabled = True
-        viewer.messages = []
-        viewer.say = lambda text, hold=0.0: viewer.messages.append(text)
-        viewer._sync_pip_geometry = lambda: None
-        viewer.render = lambda: None
-        viewer.changed = lambda: None
-        return viewer
-
-    def test_the_inset_frame_is_the_fallback_when_past_frames_are_not_ready(self):
-        viewer = self._viewer(lambda row, back=0.0: None)
-        frames = self.module.Viewer._pip_frames(viewer, object())
-        self.assertEqual(len(frames), 1)
-        self.assertEqual(frames[0].shape, (540, 960))
-        self.assertEqual(frames[0].dtype.name, 'uint8')
-
-    def test_the_auto_crop_uses_the_detected_box_and_says_so(self):
-        viewer = self._viewer(lambda row, back=0.0: None)
-        row = types.SimpleNamespace(pip_crop=(0.0, 0.0, 1.0, 1.0))
-        original = self.module.detect_auto_crop
-        self.module.detect_auto_crop = lambda frames, faces=True: ((0.60, 0.04, 0.30, 0.30), 1.0)
-        try:
-            result = self.module.Viewer._auto_pip_crop_for(viewer, row)
-        finally:
-            self.module.detect_auto_crop = original
-        self.assertTrue(result)
-        self.assertLess(row.pip_crop[2], 1.0)
-        self.assertGreater(row.pip_crop[0], 0.5)
-        self.assertIn('已自动框选摄像头小窗', viewer.messages[-1])
-
-    def test_a_failed_detection_says_why_and_keeps_the_crop(self):
-        viewer = self._viewer(lambda row, back=0.0: None)
-        row = types.SimpleNamespace(pip_crop=(0.0, 0.0, 1.0, 1.0))
-        original = self.module.detect_auto_crop
-        self.module.detect_auto_crop = lambda frames, faces=True: (None, 0.0)
-        try:
-            result = self.module.Viewer._auto_pip_crop_for(viewer, row)
-        finally:
-            self.module.detect_auto_crop = original
-        self.assertFalse(result)
-        self.assertEqual(row.pip_crop, (0.0, 0.0, 1.0, 1.0))
-        self.assertIn('没认出摄像头小窗', viewer.messages[-1])
-
-    def test_a_detector_crash_is_reported_instead_of_vanishing(self):
-        viewer = self._viewer(lambda row, back=0.0: None)
-        row = types.SimpleNamespace(pip_crop=(0.0, 0.0, 1.0, 1.0))
-        original = self.module.detect_auto_crop
-
-        def boom(frames, faces=True):
-            raise RuntimeError('cascade exploded')
-
-        self.module.detect_auto_crop = boom
-        try:
-            result = self.module.Viewer._auto_pip_crop_for(viewer, row)
-        finally:
-            self.module.detect_auto_crop = original
-        self.assertFalse(result)
-        self.assertIn('cascade exploded', viewer.messages[-1])
-
-    def test_an_empty_crop_source_retries_before_giving_up(self):
-        viewer = self._viewer(lambda row, back=0.0: None)
-        viewer.canvas.pip_image = self.module.QImage()
-        viewer._pip_frames = lambda row: []
-        row = types.SimpleNamespace(pip_crop=(0.0, 0.0, 1.0, 1.0))
-        result = self.module.Viewer._auto_pip_crop_for(viewer, row, retries=1)
-        self.assertFalse(result)
-        self.assertIn('正在取这一路的画面', viewer.messages[-1])
-
-
-    def test_the_auto_crop_leaves_a_line_in_the_host_log(self):
-        lines = []
-        viewer = types.SimpleNamespace(context=types.SimpleNamespace(log=lines.append))
-        self.module.Viewer._auto_pip_log(viewer, "hello")
-        self.assertEqual(lines, ["自动框选：hello"])
-
-    def test_logging_survives_a_host_without_a_log(self):
-        self.module.Viewer._auto_pip_log(types.SimpleNamespace(), "hello")
-        self.module.Viewer._auto_pip_log(types.SimpleNamespace(context=object()), "hello")
-
-    def test_the_click_reports_which_room_it_could_not_find(self):
-        lines = []
-        viewer = types.SimpleNamespace(
-            context=types.SimpleNamespace(log=lines.append),
-            pip_source=types.SimpleNamespace(currentData=lambda: None),
-            pip_room='', rows={}, messages=[])
-        viewer.say = lambda text, hold=0.0: viewer.messages.append(text)
-        viewer._auto_pip_log = lambda text: self.module.Viewer._auto_pip_log(viewer, text)
-        self.module.Viewer._auto_pip_crop_clicked(viewer)
-        self.assertTrue(any('row=无' in line for line in lines), lines)
-        self.assertIn('请先把要放进画中画的那一路', viewer.messages[-1])
 
 
 class ViewerStatusTests(unittest.TestCase):

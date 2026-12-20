@@ -1,32 +1,12 @@
-"""Locate the talker camera window inside a secondary stream frame.
+"""Find the commentator's camera using local face detections and window edges.
 
-The host already ships numpy and OpenCV (see the app's ``requirements.txt``), so
-this module leans on OpenCV's Haar cascades for the one signal that is actually
-reliable on a real broadcast: a face. A talker camera exists to show a person,
-and a person's face is the only thing in the frame that a generic detector can
-find without knowing the stream.
-
-The pipeline is:
-
-  1. run three Haar cascades on a few frames taken a fraction of a second apart
-  2. keep only faces reported in two or more frames at the same spot, which
-     throws away the single-frame false positives that make detector output
-     jump around
-  3. grow a 16:9 window around the winning face; the window is
-     ``FACINGS`` (2.6 / 3.4 / 4.5) times the face height, because broadcast
-     cameras frame a talking head at wildly different crops
-  4. snap each candidate's edges onto the nearest strong picture step and keep
-     the candidate whose border is the strongest -- that is the window frame
-  5. fall back to ``None`` when no face shows up at all, so the caller can tell
-     the viewer to draw the box by hand instead of silently cropping the whole
-     picture
-
-``snap`` is also useful on its own: it is what pulls a hand drawn crop onto the
-real window border.
+Prefer the host's bundled YuNet model. Source installations without that model
+can fall back to OpenCV's Haar classifiers. No frames leave the process.
 """
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 import numpy as np
 
@@ -61,11 +41,36 @@ CASCADES = (
 )
 
 _saved_cascades = None
+_model = None
+
+
+def _load_yunet():
+    """Reuse the offline face model shipped for the host's cover thumbnails."""
+    import ddm
+    path = (Path(ddm.__file__).resolve().parent / "assets" / "cover-focus"
+            / "face_detection_yunet_2023mar.onnx")
+    weights = np.frombuffer(path.read_bytes(), dtype=np.uint8)
+    return cv2.FaceDetectorYN.create("onnx", weights, np.empty(0, dtype=np.uint8),
+                                     (320, 320), .68, .3, 100)
+
+
+def _yunet():
+    global _model
+    if _model is None:
+        try:
+            _model = _load_yunet()
+        except (ImportError, OSError, AttributeError, TypeError):
+            _model = False
+        except Exception as error:
+            if cv2 is None or not isinstance(error, cv2.error):
+                raise
+            _model = False
+    return _model
 
 
 def available():
     """True when a face detector can actually run."""
-    return bool(_cascades())
+    return bool(_yunet() or _cascades())
 
 
 def _cascades():
@@ -91,31 +96,35 @@ def stable_change(current, pending, rect, confidence):
     """Return (confirmed, next pending). Reject jitter and single-batch false positives."""
     if rect is None or confidence < 2 / 3 or _overlap(current, rect) >= .55:
         return None, None
+    if tuple(current) == FULL:
+        # The first batch already requires a face in at least two distinct frames.
+        return clamp(rect), None
     if pending is not None and _overlap(pending, rect) >= .65:
         return clamp(rect), None
     return None, rect
 
 
-def detect(frames, faces=True):
-    # The cached OpenCV classifiers are shared with the manual crop button.
+def detect(frames, faces=True, reference=None):
+    # The detector's input size and cached classifiers are mutable.
     with _detector_lock:
-        return _detect(frames, faces)
+        return _detect(frames, faces, reference)
 
 
-def _detect(frames, faces=True):
+def _detect(frames, faces=True, reference=None):
     """Return ``(rect, confidence)`` for the talker camera, or ``(None, 0.0)``.
 
     ``frames`` is a sequence of grayscale images of the same size. Two or three
-    frames a fraction of a second apart are enough; a single frame is accepted
-    too, just with less confidence.
+    frames a fraction of a second apart are enough. A single frame is ignored.
     """
     prepared = _prepare(frames)
-    if not prepared or not faces:
-        return None, 0.0
-    if len(prepared) < 2:
+    if not faces or len(prepared) < 2:
         # One frame cannot separate the talker from a face inside the game.
         return None, 0.0
     clusters = _face_clusters(prepared)
+    if clusters and reference is not None and reference.shape == prepared[-1].shape and _yunet():
+        # The same player camera in both broadcasts belongs to the game feed.
+        shared = _faces(reference)
+        clusters = [c for c in clusters if not any(_overlap(c["box"], b) >= .4 for b in shared)]
     if not clusters:
         return None, 0.0
     current = prepared[-1]
@@ -128,7 +137,6 @@ def _detect(frames, faces=True):
     # up in every frame, so only the most persistent clusters are considered.
     steady = [cluster for cluster in clusters if cluster["frames"] == clusters[0]["frames"]]
     motion = _motion(prepared)
-    moving = float(motion.mean()) if motion is not None else 0.0
     candidates = []
     for cluster in steady:
         for aspect in ASPECTS:
@@ -147,8 +155,45 @@ def _detect(frames, faces=True):
     _score, rect, cluster = max(near, key=lambda entry: entry[0])
     rect = _widen(rect, GROW)
     rect = snap(current, rect, tolerance=FINAL_SNAP) or rect
+    rect = _camera_edges(np.mean(prepared, axis=0), rect)
     confidence = min(1.0, float(cluster["frames"]) / max(1.0, float(len(prepared))))
     return clamp(rect), confidence
+
+
+def _camera_edges(gray, rect):
+    """Find long seams around the face, preferring the inside edge of a title strip."""
+    height, width = gray.shape
+    x, y, w, h = rect
+    left, right = round(x * width), round((x + w) * width)
+    top, bottom = round(y * height), round((y + h) * height)
+
+    def edge(image, start, end, target, span, leading):
+        inset = round((end - start) * .07)
+        region = image[start + inset:end - inset]
+        limit = image.shape[1]
+        lo, hi = max(2, target - span), min(limit - 1, target + span + 1)
+        if hi <= lo or not region.size:
+            return target
+        # Cap each pixel's contribution so isolated letters cannot dominate a seam.
+        diff = np.abs(region[:, lo + 1:hi + 1] - region[:, lo - 2:hi - 2])
+        score = np.minimum(diff, 60).mean(axis=0)
+        index = int(score.argmax())
+        peak = score[index]
+        if peak < 23 and min(target, limit - target) < span:
+            return 0 if leading else limit
+        if peak < 15:
+            return target
+        if peak > 32:
+            strong = np.flatnonzero(score >= max(29, .65 * peak))
+            index = int(strong[-1] if leading else strong[0])
+        return lo + index
+
+    dx, dy = round((right - left) * .15), round((bottom - top) * .16)
+    x0 = edge(gray, top, bottom, left, dx, True)
+    x1 = edge(gray, top, bottom, right, dx, False)
+    y0 = edge(gray.T, left, right, top, dy, True)
+    y1 = edge(gray.T, left, right, bottom, dy, False)
+    return x0 / width, y0 / height, (x1 - x0) / width, (y1 - y0) / height
 
 
 def _motion(frames):
@@ -238,6 +283,14 @@ def _face_clusters(frames):
 
 
 def _faces(gray):
+    detector = _yunet()
+    if detector:
+        height, width = gray.shape[:2]
+        detector.setInputSize((width, height))
+        _, boxes = detector.detect(cv2.cvtColor(gray.astype(np.uint8), cv2.COLOR_GRAY2BGR))
+        # Tiny fixed portraits in team lists are not commentator cameras.
+        return [] if boxes is None else [tuple(map(float, box[:4])) for box in boxes
+                                          if box[3] >= max(12, height * .043)]
     cascades = _cascades()
     if not cascades:
         return []

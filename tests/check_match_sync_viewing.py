@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("DDM_NO_SAVE", "1")
 
-from PySide6.QtCore import QEvent
+from PySide6.QtCore import QEvent, QRectF
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QWidget
 
@@ -123,7 +123,8 @@ class Viewing(unittest.TestCase):
         self.assertIsNone(v.track_pending)
         image = QImage(160, 90, QImage.Format_RGB32)
         image.fill(0x203040)
-        with patch.object(viewer, "detect_auto_crop", return_value=(RIGHT, .9)) as detect:
+        with patch.object(viewer, "camera_available", return_value=True), \
+                patch.object(viewer, "detect_auto_crop", return_value=(RIGHT, .9)) as detect:
             for key in range(6):
                 v.canvas.set_pip((key, image))
                 v.track_next = 0
@@ -139,6 +140,79 @@ class Viewing(unittest.TestCase):
         with patch.object(v, "_crop_dialog", return_value=LEFT):
             v._pip_crop_clicked()
         self.assertFalse(row.track_camera)
+
+    def _start_camera(self):
+        v, row = self.v, self.v.rows["22"]
+        v.canvas.image_rect = QRectF(0, 0, 1280, 720)
+        v.track_check.click()
+        v.running = True
+        row.decoder = Mock()
+        return row
+
+    def _feed_camera(self, images):
+        v = self.v
+        for key, image in enumerate(images):
+            v.rows["22"].decoder.picture_at.return_value = (key, image)
+            v.track_next = 0
+            v._render_pip(key, {"22": 0})
+        deadline = time.monotonic() + 5
+        while v.tracking_busy and time.monotonic() < deadline:
+            APP.processEvents()
+            time.sleep(.002)
+        self.assertFalse(v.tracking_busy)
+
+    def test_one_switch_crops_first_batch_without_a_second_button(self):
+        v = self.v
+        self.assertNotIn("自动框选", [button.text() for button in v.findChildren(QPushButton)])
+        self.assertEqual(v.track_check.text(), "自动框选摄像头")
+        row = self._start_camera()
+        self.assertTrue(v.canvas.pip_waiting)
+        image = QImage(1280, 720, QImage.Format_RGB32)
+        image.fill(0x203040)
+        with patch.object(viewer, "camera_available", return_value=True), \
+                patch.object(viewer, "detect_auto_crop", return_value=(RIGHT, 2/3)) as detect:
+            self._feed_camera([image] * 3)
+        detect.assert_called_once()
+        self.assertEqual(row.pip_crop, RIGHT)
+        self.assertFalse(v.canvas.pip_waiting)
+        self.assertEqual(v.canvas._pip_source(), (768, 432, 320, 180))
+        self.assertFalse(v.canvas.pip_box.isEmpty())
+
+    def test_missing_model_explains_how_to_recover(self):
+        self._start_camera()
+        image = QImage(320, 180, QImage.Format_RGB32)
+        image.fill(0)
+        with patch.object(viewer, "camera_available", return_value=False):
+            self._feed_camera([image] * 3)
+        self.assertIn("手动框选", self.v.pip_hint.text())
+        self.assertTrue(self.v.canvas.pip_box.isEmpty())
+        self.v.track_check.click()
+        self.assertFalse(self.v.canvas.pip_box.isEmpty())
+
+    def test_failed_first_batch_retries_quickly_without_showing_the_full_feed(self):
+        self._start_camera()
+        self.v._tracking_finished(self.v.track_token, (None, 0))
+        self.assertIn("重试", self.v.pip_hint.text())
+        self.assertLessEqual(self.v.track_next - time.monotonic(), 1.1)
+        self.assertTrue(self.v.canvas.pip_waiting)
+
+    def test_detector_error_preserves_existing_crop(self):
+        self.v.rows["22"].pip_crop = LEFT
+        row = self._start_camera()
+        image = QImage(320, 180, QImage.Format_RGB32)
+        image.fill(0)
+        with patch.object(viewer, "camera_available", return_value=True), \
+                patch.object(viewer, "detect_auto_crop", side_effect=RuntimeError()):
+            self._feed_camera([image] * 3)
+        self.assertIn("识别异常", self.v.pip_hint.text())
+        self.assertEqual(row.pip_crop, LEFT)
+
+    def test_disabled_tracking_ignores_queued_result(self):
+        row = self._start_camera()
+        token = self.v.track_token
+        self.v.track_check.click()
+        self.v._tracking_finished(token, (LEFT, 1))
+        self.assertEqual(row.pip_crop, autocrop.FULL)
 
     def test_tracker_rejects_jitter_missing_or_weak_detections(self):
         for candidate, score in [(None, 0), (LEFT, 1), (RIGHT, .5)]:

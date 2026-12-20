@@ -3,14 +3,12 @@ from __future__ import annotations
 
 import re
 import sys
-import tempfile
 import threading
 import time
 
 import numpy as np
 from collections import deque
 from dataclasses import replace
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import QEasingCurve, QEvent, QMetaObject, QMimeData, QObject, QPoint, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt, QThread, QTimer, Signal, Slot
@@ -35,7 +33,7 @@ from .panels import ConsoleIconButton, MatchSettingsDialog, SettingsPanel, style
 from .replay import ReplayBar, ReplayTimeline
 from .regions import match_regions
 
-from .autocrop import clamp as clamp_auto_crop, detect as detect_auto_crop, stable_change
+from .autocrop import FULL, available as camera_available, detect as detect_auto_crop, stable_change
 from .pip import (CORNERS as PIP_CORNERS, DEFAULT_WIDTH, HANDLE, MAX_WIDTH, MIN_BOX, MIN_WIDTH,
                 clamp_box, clamp_crop, crop_pixels, fit, from_normalized, inset as pip_inset,
                 resize_keeping_aspect, to_normalized)
@@ -118,6 +116,7 @@ class Canvas(QFrame):
         self.pip_image = QImage()
         self.pip_key = None
         self.pip_crop = (0.0, 0.0, 1.0, 1.0)
+        self.pip_waiting = False
         self.pip_rect = None
         self.pip_default = ("right-bottom", DEFAULT_WIDTH)
         self.pip_box = QRectF()
@@ -163,7 +162,7 @@ class Canvas(QFrame):
 
     def _pip_box(self):
         """Pixel rect of the inset inside the picture, or an empty rect."""
-        if self.pip_image.isNull() or self.image_rect.isEmpty():
+        if self.pip_waiting or self.pip_image.isNull() or self.image_rect.isEmpty():
             return QRectF()
         source = self._pip_source()
         aspect = source[2] / max(1, source[3])
@@ -1523,30 +1522,24 @@ class Viewer(QDialog):
         self.pip_source = QComboBox()
         self.pip_source.setMinimumWidth(150)
         self.pip_source.setToolTip("画中画取自哪一路：通常是画质较糊、但想看到人脸的那一路。")
-        self.pip_crop_button = QPushButton("框选画面")
+        self.pip_crop_button = QPushButton("手动框选")
         self.pip_crop_button.setToolTip("拖选画中画要显示的部分，例如二路解说的人脸。")
-        self.pip_auto_button = QPushButton("自动框选")
-        self.track_check = QCheckBox("自动重框")
+        self.track_check = QCheckBox("自动框选摄像头")
         style_checkbox(self.track_check)
-        self.track_check.setToolTip("只跟踪当前来源的摄像头。连续两次确认位置变化后更新，手动框选会关闭跟踪。")
+        self.track_check.setToolTip("自动找出副画面里的主播摄像头，只显示该区域，并持续跟踪位置。手动框选会关闭自动识别。")
         self.track_check.toggled.connect(self._track_changed)
-        self.pip_auto_button.setToolTip(
-            "在二路画面里找解说摄像头的小窗并直接裁成画中画：按人脸大小和窗口边框估计，"
-            "认不出就提示你手动框选。")
         self.pip_hint = QLabel("小窗可拖动，拖右下角缩放")
         self.pip_hint.setStyleSheet(f"color: {theme.TEXT3};")
         self.pip_hint.setToolTip("在画面上直接拖动小窗移动位置；拖小窗右下角调整大小。")
         self.pip_check.toggled.connect(self._pip_changed)
         self.pip_source.currentIndexChanged.connect(self._pip_changed)
         self.pip_crop_button.clicked.connect(self._pip_crop_clicked)
-        self.pip_auto_button.clicked.connect(self._auto_pip_crop_clicked)
         self.pip_row = QHBoxLayout()
         self.pip_row.setSpacing(6)
         self.pip_row.addWidget(self.pip_check)
         self.pip_row.addWidget(self.pip_source, 1)
-        self.pip_row.addWidget(self.pip_crop_button)
-        self.pip_row.addWidget(self.pip_auto_button)
         self.pip_row.addWidget(self.track_check)
+        self.pip_row.addWidget(self.pip_crop_button)
         self.pip_row.addWidget(self.pip_hint)
         self.hidden_host_widgets = {}
         self.sidebar_style = None
@@ -1666,7 +1659,6 @@ class Viewer(QDialog):
         self.notice = QLabel('')
         self.notice.setWordWrap(True)
         self.notice_hold = 0.0
-        self.pip_stamp = ('', 0.0)
         body = QWidget()
         body.setObjectName("MatchSyncRows")
         self.rows_layout = QVBoxLayout(body)
@@ -3970,6 +3962,7 @@ class Viewer(QDialog):
         row = self.rows.get(self.pip_room)
         crop = tuple(row.pip_crop) if row is not None else (0.0, 0.0, 1.0, 1.0)
         self.canvas.pip_crop = crop
+        self.canvas.pip_waiting = bool(row and row.track_camera and crop == FULL)
         self.canvas.pip_rect = self.pip_rect
         self.canvas.pip_default = (self.pip_corner, self.pip_width)
 
@@ -4040,6 +4033,7 @@ class Viewer(QDialog):
         self.track_check.setChecked(bool(row and row.track_camera))
         self.track_check.blockSignals(False)
         self.track_check.setEnabled(self.pip_enabled and bool(row))
+        self._camera_hint(row)
 
     def _read_pip(self):
         self.pip_enabled = self.pip_check.isChecked()
@@ -4047,7 +4041,6 @@ class Viewer(QDialog):
         self._select_pip(data)
         self.pip_source.setEnabled(self.pip_enabled and bool(data))
         self.pip_crop_button.setEnabled(self.pip_enabled and bool(data))
-        self.pip_auto_button.setEnabled(self.pip_enabled and bool(data))
         self.pip_hint.setEnabled(self.pip_enabled)
         if self.pip_enabled and not data:
             self.notice.setText("画中画没有可选来源：请再拖入至少一位主播，或先取消勾选")
@@ -4084,7 +4077,19 @@ class Viewer(QDialog):
         row = self.rows.get(self.pip_room)
         if row:
             row.track_camera = enabled
+            self._camera_hint(row)
+            self._sync_pip_geometry()
+            self.canvas.pip_box = self.canvas._pip_box()
+            self.canvas.update()
             self.changed()
+
+    def _camera_hint(self, row):
+        if not row or not row.track_camera:
+            self.pip_hint.setText("小窗可拖动，拖右下角缩放")
+        elif tuple(row.pip_crop) == FULL:
+            self.pip_hint.setText("正在识别摄像头…")
+        else:
+            self.pip_hint.setText("已框选 · 跟踪中")
 
     def _sample_camera(self, row):
         if self.replay.active or row.paused or self.canvas.pip_drag:
@@ -4094,7 +4099,7 @@ class Viewer(QDialog):
         now = time.monotonic()
         if self.tracking_busy or now < self.track_next or self.canvas.pip_key == self.track_key:
             return
-        self.track_next = now + .2
+        self.track_next = now + .14
         frame = self._pip_thumb(self.canvas.pip_image)
         if frame is None:
             return
@@ -4103,15 +4108,19 @@ class Viewer(QDialog):
         if len(self.track_frames) < 3:
             return
         frames, self.track_frames = self.track_frames, []
+        reference = self._pip_thumb(self.canvas.image)
         self.track_next = now + (12 if self.eco_mode else 6)
         self.tracking_busy = True
         token, results = self.track_token, self.results
 
         def detect():
             try:
-                result = detect_auto_crop(frames, faces=True)
-            except Exception:
-                result = (None, 0.)
+                if camera_available():
+                    result = detect_auto_crop(frames, reference=reference)
+                else:
+                    result = "未找到识别模型，请手动框选"
+            except Exception as error:
+                result = f"识别异常（{type(error).__name__}），正在重试"
             results.tracked.emit(token, result)
 
         threading.Thread(target=detect, daemon=True, name="match-camera").start()
@@ -4123,14 +4132,30 @@ class Viewer(QDialog):
         if (token is not self.track_token or not row or not row.track_camera or not row.decoder
                 or row.paused or self.replay.active or self.canvas.pip_drag or not self.running):
             return
+        if isinstance(result, str):
+            self.track_pending = None
+            self.pip_hint.setText(result)
+            return
         rect, self.track_pending = stable_change(row.pip_crop, self.track_pending, *result)
         if rect is not None:
             self._keep_pip_centre(row.pip_crop, rect)
             row.pip_crop = rect
             row.pip_rect = self.pip_rect
             self._sync_pip_geometry()
+            self.canvas.pip_box = self.canvas._pip_box()
             self.canvas.update()
             self.changed()
+            self.say("已自动框选摄像头小窗", hold=3.)
+        if self.track_pending is not None:
+            self.track_next = time.monotonic() + .35
+            self.pip_hint.setText("正在确认新位置…")
+        elif tuple(row.pip_crop) == FULL:
+            self.track_next = time.monotonic() + 1.
+            self.pip_hint.setText("未找到摄像头，正在重试")
+        elif result[0] is None:
+            self.pip_hint.setText("暂未识别，保留原框")
+        else:
+            self._camera_hint(row)
 
     @staticmethod
     def _pip_thumb(image, width=960, height=540):
@@ -4144,148 +4169,6 @@ class Viewer(QDialog):
         stride = small.bytesPerLine()
         data = np.frombuffer(small.constBits(), dtype=np.uint8, count=stride * small.height())
         return data.reshape(small.height(), stride)[:, :small.width()].copy()
-
-    def _grab_picture(self, row, back=0.0):
-        """The decoded picture of one room ``back`` seconds before what the inset shows."""
-        if row is None or row.decoder is None:
-            return None
-        room_id, shown = self.pip_stamp
-        if room_id == self.pip_active_room():
-            timestamp = shown - back
-        else:
-            timestamp = self.live_clock() + self.shifts().get(row.room_id, 0) - back
-        picture = (row.decoder.picture_at(timestamp) if hasattr(row.decoder, "picture_at")
-                   else row.decoder.history.frame_at(timestamp))
-        if isinstance(picture, (tuple, list)) and len(picture) > 1:
-            picture = picture[1]
-        return picture if isinstance(picture, QImage) else None
-
-    def _pip_frames(self, row):
-        """A few recent grayscale frames of ``row``, oldest first.
-
-        The picture reader decodes on a worker thread, so past frames are often
-        not ready yet. The frame already drawn in the inset is the reliable
-        fallback: it is exactly what the user sees, and it is always there.
-        """
-        frames = []
-        seen = set()
-        for back in (0.75, 0.5, 0.25, 0.0):
-            picture = self._grab_picture(row, back)
-            if picture is None or id(picture) in seen:
-                continue
-            seen.add(id(picture))
-            thumb = self._pip_thumb(picture)
-            if thumb is not None:
-                frames.append(thumb)
-        if not frames:
-            shown = getattr(self.canvas, "pip_image", None)
-            if shown is not None and not shown.isNull():
-                thumb = self._pip_thumb(shown)
-                if thumb is not None:
-                    frames.append(thumb)
-        return frames
-
-    def _auto_pip_log(self, text):
-        """Report one line about the auto crop into the host log."""
-        log = getattr(getattr(self, "context", None), "log", None)
-        if callable(log):
-            try:
-                log(f"自动框选：{text}")
-            except Exception:
-                pass
-
-    def _auto_pip_dump(self, frames, rect):
-        """Leave the detector input and answer on disk for troubleshooting."""
-        try:
-            folder = Path(tempfile.gettempdir()) / "match_sync_autocrop"
-            folder.mkdir(parents=True, exist_ok=True)
-            stamp = time.strftime("%Y%m%d-%H%M%S")
-            for name in sorted(folder.glob("frame-*.png"))[:-4]:
-                name.unlink()
-            if frames:
-                image = QImage(frames[-1].data, frames[-1].shape[1], frames[-1].shape[0],
-                               frames[-1].strides[0], QImage.Format_Grayscale8)
-                image.save(str(folder / ("frame-" + stamp + ".png")))
-            note = stamp + " frames=" + str(len(frames)) + " rect=" + str(rect) + chr(10)
-            (folder / "result.txt").write_text(note, encoding="utf-8")
-            return str(folder)
-        except Exception:
-            return ""
-
-    def _auto_pip_crop_clicked(self):
-        row = self.rows.get(self.pip_source.currentData() or self.pip_room)
-        self._auto_pip_log(f"点击；来源={self.pip_source.currentData()!r} pip_room={self.pip_room!r} "
-                           f"rows={list(self.rows)!r} row={'有' if row is not None else '无'}")
-        if row is None:
-            self.say("请先把要放进画中画的那一路加入比赛二路，再自动框选", hold=6.0)
-            return
-        # The decoder cannot always hand back past frames, but the canvas already
-        # shows what the viewer sees, so sample it a few times instead.
-        frames = []
-        self._reset_tracking()
-        self._auto_grab_frames(row, frames, 4, self.track_token)
-
-    def _auto_grab_frames(self, row, frames, left, token):
-        """Take one canvas snapshot now and keep sampling for a few hundred ms."""
-        if token is not self.track_token or self.rows.get(self.pip_active_room()) is not row:
-            return
-        image = getattr(self.canvas, "pip_image", None)
-        if image is not None and not image.isNull():
-            try:
-                frames.append(self._pip_thumb(image))
-            except Exception as error:
-                self._auto_pip_log(f"缩略图失败：{error!r}")
-        if left > 1:
-            QTimer.singleShot(140, self, lambda: self._auto_grab_frames(row, frames, left - 1, token))
-            return
-        self._auto_pip_crop_for(row, frames=frames)
-
-    def _auto_pip_crop_for(self, row, retries=0, frames=None):
-        """Find the talker camera window in ``row`` and use it as the crop."""
-        decoder = getattr(row, "decoder", None)
-        self._auto_pip_log(f"取帧开始 retries={retries} 解码器={'有' if decoder is not None else '无'} "
-                           f"pip_stamp={getattr(self, 'pip_stamp', None)!r}")
-        frames = list(frames or [])
-        if len(frames) < 2:
-            # One frame cannot separate the talker from a face inside the game, so
-            # top the samples up from the decoder history when the canvas ran dry.
-            try:
-                for extra in self._pip_frames(row):
-                    if extra is not None:
-                        frames.append(extra)
-            except Exception as error:  # a detector hiccup must never break playback
-                self._auto_pip_log(f"取帧异常：{error!r}")
-        self._auto_pip_log(f"取到 {len(frames)} 帧，尺寸 {[tuple(frame.shape) for frame in frames]}")
-        if len(frames) < 2:
-            if retries > 0:
-                self.say("正在取这一路的画面…", hold=3.0)
-                QTimer.singleShot(250, lambda: self._auto_pip_crop_for(row, retries - 1))
-                return False
-            self.say("这一路还没有画面：等播放稳定后再点「自动框选」，或用「框选画面」手动框", hold=6.0)
-            return False
-        rect = None
-        try:
-            rect, _score = detect_auto_crop(frames, faces=True)
-        except Exception as error:
-            self.say(f"自动框选识别出错：{error}", hold=8.0)
-            return False
-        if rect is None:
-            self._auto_pip_log(f"没有候选；已导出 {self._auto_pip_dump(frames, None)}")
-            self.say("没认出摄像头小窗：等画面稳定后再点一次，或用「框选画面」手动框", hold=6.0)
-            return False
-        previous = tuple(row.pip_crop)
-        row.pip_crop = clamp_auto_crop(rect)
-        self._keep_pip_centre(previous, row.pip_crop)
-        row.pip_rect = self.pip_rect
-        self._reset_tracking()
-        if not self.pip_enabled:
-            self.pip_check.setChecked(True)
-        self._sync_pip_geometry()
-        self.render()
-        self.changed()
-        self._auto_pip_log(f"识别 {rect} → 裁剪 {row.pip_crop}；已导出 {self._auto_pip_dump(frames, rect)}")
-        self.say("已自动框选摄像头小窗，可再用「框选画面」手动微调", hold=6.0)
-        return True
 
     def _pip_crop_clicked(self):
         row = self.rows.get(self.pip_source.currentData() or self.pip_room)
@@ -4319,7 +4202,6 @@ class Viewer(QDialog):
             self.canvas.clear_pip()
             return
         timestamp = clock + shifts[room_id]
-        self.pip_stamp = (room_id, timestamp)
         picture = (row.decoder.picture_at(timestamp) if hasattr(row.decoder, "picture_at")
                    else row.decoder.history.frame_at(timestamp))
         if picture is None:
