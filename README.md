@@ -1,6 +1,6 @@
 # DD监控室CE · 二路插件（分支修改版）
 
-这是 [DD 监控室 CE](https://github.com/Lanpropro/DD_Monitor_CE) 二路插件 `match_sync` 的**分支修改版**：基于原作者 `1.5` 修改，当前版本 `2.0r7`。
+这是 [DD 监控室 CE](https://github.com/Lanpropro/DD_Monitor_CE) 二路插件 `match_sync` 的**分支修改版**：基于原作者 `1.5` 修改，当前版本 `2.0r8`。
 
 本仓库只包含二路插件本体，不包含其他插件，也没有其他插件的下载入口。
 
@@ -9,6 +9,8 @@
 
 
 ## 适用范围
+
+`2.0r8` 新增按房间记忆画中画、自动重框、毫秒偏移显示、布局保存与恢复、重连提示和性能模式。详见[操作指南](plugins/match_sync/README.md)。
 
 - 本体：DD 监控室 CE `0.6` 及以上，Windows 10/11
 - 运行依赖：本体自带的 libmpv，以及 PyAV、NumPy、FFmpeg
@@ -23,7 +25,7 @@
 
 | 插件 | ID | 版本 |
 | --- | --- | --- |
-| 比赛二路同步 | `match_sync` | 2.0r7 |
+| 比赛二路同步 | `match_sync` | 2.0r8 |
 
 ## 修改版做了什么
 
@@ -35,7 +37,7 @@
 
 ## 安装
 
-1. 下载 `match_sync-2.0r7.zip`（实测确认后才会挂到 Releases；此前用本地归档的包）；GitHub 自动生成的 Source code ZIP 不能当作安装包
+1. 下载 `match_sync-2.0r8.zip`（实测确认后才会挂到 Releases；此前用本地归档的包）；GitHub 自动生成的 Source code ZIP 不能当作安装包
 2. 先在「设置 → 插件」删除旧的 `match_sync`（本体不支持同 ID 覆盖）
 3. 「装载插件…」选择该 ZIP，或把 ZIP 拖入插件页面
 4. 勾选插件，点「保存并重启」

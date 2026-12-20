@@ -4,7 +4,8 @@ import ctypes
 import sys
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QCursor, QLinearGradient, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QFormLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
+                               QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget)
 
 from ddm import theme
 
@@ -120,7 +121,23 @@ class MatchSettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QFormLayout()
         form.addRow('缓存余量', viewer.buffer_reserve)
+        eco = QCheckBox('性能模式')
+        eco.setChecked(viewer.eco_mode)
+        eco.setToolTip('限制界面刷新至约 30 帧/秒，减半画面缓存预算，降低自动分析频率。')
+        eco.toggled.connect(viewer.set_eco_mode)
+        form.addRow('多路播放', eco)
         layout.addLayout(form)
+        buttons = QHBoxLayout()
+        save = QPushButton('保存布局')
+        restore = QPushButton('恢复布局')
+        status = QLabel('保存会覆盖上次布局。停止播放后可恢复。')
+        status.setWordWrap(True)
+        save.clicked.connect(lambda: status.setText(viewer.save_layout()))
+        restore.clicked.connect(lambda: status.setText(viewer.restore_layout()))
+        buttons.addWidget(save)
+        buttons.addWidget(restore)
+        layout.addLayout(buttons)
+        layout.addWidget(status)
         note = QLabel('自动对齐和对照微调保留在外部控制栏。\n重放最多回看十分钟，实际范围取主画面可用缓存。')
         note.setWordWrap(True)
         layout.addWidget(note)

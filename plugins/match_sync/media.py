@@ -253,7 +253,9 @@ class Decoder:
             return
         attempt = 0
         while not self.cancelled.is_set():
-            self.events.state.emit("正在取流…" if attempt == 0 else "正在重新连接…")
+            self.events.state.emit("正在取流…" if attempt == 0 else f"正在第 {attempt} 次重新连接…")
+            started = None
+            reason = "取流中断"
             try:
                 url, headers = self._resolve(attempt)
                 if self.cancelled.is_set():
@@ -265,15 +267,21 @@ class Decoder:
                     self.history = self._history()
                     self.history.previous = previous
                     self.events.reset.emit()
+                started = time.monotonic()
                 self._capture(executable, url, headers)
             except bili.Cancelled:
                 return
             except Exception:
-                if not self.cancelled.is_set():
-                    self.events.state.emit("连接或解码失败；稍后重试，可停止后重新开始")
-            if self.cancelled.wait(min(5, .5 + attempt * .5)):
-                break
+                reason = "连接或解码异常"
+            if self.cancelled.is_set():
+                return
+            if started is not None and self.last_frame_received - started >= 15:
+                attempt = 0
             attempt += 1
+            delay = min(5., attempt * .5)
+            self.events.state.emit(f"{reason}，{delay:g} 秒后第 {attempt} 次重新连接")
+            if self.cancelled.wait(delay):
+                break
 
     def _capture(self, executable: str, url: str, headers: dict) -> None:
         process = None

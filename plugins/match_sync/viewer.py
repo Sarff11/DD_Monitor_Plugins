@@ -35,7 +35,7 @@ from .panels import ConsoleIconButton, MatchSettingsDialog, SettingsPanel, style
 from .replay import ReplayBar, ReplayTimeline
 from .regions import match_regions
 
-from .autocrop import clamp as clamp_auto_crop, detect as detect_auto_crop
+from .autocrop import clamp as clamp_auto_crop, detect as detect_auto_crop, stable_change
 from .pip import (CORNERS as PIP_CORNERS, DEFAULT_WIDTH, HANDLE, MAX_WIDTH, MIN_BOX, MIN_WIDTH,
                 clamp_box, clamp_crop, crop_pixels, fit, from_normalized, inset as pip_inset,
                 resize_keeping_aspect, to_normalized)
@@ -646,6 +646,7 @@ class AudioPump(QObject):
 
 
 class Results(QObject):
+    tracked = Signal(object, object)
     matched = Signal(int, dict)
     completed = Signal(int, int, dict)
 
@@ -1035,7 +1036,7 @@ class QualityButton(QToolButton):
 
 
 class RoomRow(QFrame):
-    def __init__(self, viewer, room_id, preferences, color):
+    def __init__(self, viewer, room_id, preferences, color, *, automatic=None):
         super().__init__(viewer)
         self.viewer = viewer
         self.room_id = room_id
@@ -1078,6 +1079,8 @@ class RoomRow(QFrame):
             self.color = color
         self.crop = tuple(preferences.get("crop", (0, 0, 1, 1)))
         self.pip_crop = clamp_crop(preferences.get("pip_crop", (0, 0, 1, 1)))
+        self.pip_rect = clamp_box(preferences.get("pip_rect"))
+        self.track_camera = bool(preferences.get("track_camera", False))
         self.match_text = "等待画面"
         self.video_text = "未开始"
         self.chat_text = "弹幕未连接"
@@ -1115,7 +1118,9 @@ class RoomRow(QFrame):
         self.quality_button.setCurrentData(
             int(preferences.get("quality", 10000 if self.platform is not None else 250)), notify=False)
         self.quality_button.qualityChanged.connect(lambda qn, r=self: viewer._row_quality_changed(r, qn))
-        self.delay = self._offset(0 if viewer.automatic.isChecked() else preferences.get("delay", 0))
+        if automatic is None:
+            automatic = viewer.automatic.isChecked()
+        self.delay = self._offset(0 if automatic else preferences.get("delay", 0))
         self.previous_delay = self.delay.value()
         self.delay.setFixedWidth(74)
         self.delay.installEventFilter(viewer)
@@ -1249,6 +1254,9 @@ class RoomRow(QFrame):
                 self.alias.setText(value.strip())
                 self.viewer.update_main_choices()
         action.triggered.connect(rename)
+        reconnect = menu.addAction("立即重连本路")
+        reconnect.setEnabled(self.viewer.running)
+        reconnect.triggered.connect(lambda: self.viewer._reconnect_row(self))
         menu.exec_context(event)
 
     def mousePressEvent(self, event):
@@ -1334,9 +1342,37 @@ class RoomRow(QFrame):
                 "quality": self.quality,
                 "delay": self.delay.value(),
                 "show_chat": self.show_chat.isChecked(), "crop": list(self.crop),
-                "pip_crop": list(self.pip_crop)}
+                **self.pip_preferences()}
+
+    def pip_preferences(self):
+        return {"pip_crop": list(self.pip_crop),
+                "pip_rect": list(self.pip_rect) if self.pip_rect else None,
+                "track_camera": self.track_camera}
+
+    def show_offset(self, shifts):
+        ref = self.viewer.alignment.reference
+        if self.decoder is None:
+            text = "单位：秒 · + 正数延后本路 · − 负数相对提前本路"
+        elif ref not in self.viewer.rows:
+            text = "偏移待确认"
+        elif self.paused or self.viewer.rows[ref].paused:
+            text = "已暂停 · 偏移不可用"
+        elif (self.room_id not in shifts or ref not in shifts or self.sync_state != "已同步"
+              or self.viewer.rows[ref].sync_state != "已同步"):
+            text = "偏移待确认"
+        elif self.room_id == ref:
+            text = "主画面基准 · 0 ms"
+        elif self.room_id in self.viewer.independent_shifts:
+            text = "独立播放 · 偏移待确认"
+        else:
+            ms = round((shifts[ref] - shifts[self.room_id]) * 1000)
+            text = f"相对主画面 {ms:+d} ms · 正值延后本路"
+        if text != self.offset_hint.text():
+            self.offset_hint.setText(text)
 
     def refresh_status(self):
+        if self.decoder is None:
+            self.show_offset({})
         self.realign.setVisible(self.viewer.alignment.automatic and self.room_id != self.viewer.alignment.reference)
         match_text = self.match_text
         if not self.viewer.alignment.automatic:
@@ -1470,6 +1506,12 @@ class Viewer(QDialog):
         self.pip_enabled = bool(saved_pip.get("enabled", False))
         self.pip_room = str(saved_pip.get("room") or "")
         self.pip_rect = clamp_box(saved_pip.get("rect"))
+        self.pip_memory = dict(context.setting("pip_memory", {}) or {})
+        if self.pip_room and self.pip_rect:
+            self.pip_memory.setdefault(self.pip_room, {"pip_rect": list(self.pip_rect)})
+        self.eco_mode = bool(context.setting("eco_mode", False))
+        self.tracking_busy = False
+        self._reset_tracking()
         self.pip_corner = saved_pip.get("corner") if saved_pip.get("corner") in PIP_CORNERS else "right-bottom"
         try:
             self.pip_width = min(MAX_WIDTH, max(MIN_WIDTH, float(saved_pip.get("width", DEFAULT_WIDTH))))
@@ -1484,6 +1526,10 @@ class Viewer(QDialog):
         self.pip_crop_button = QPushButton("框选画面")
         self.pip_crop_button.setToolTip("拖选画中画要显示的部分，例如二路解说的人脸。")
         self.pip_auto_button = QPushButton("自动框选")
+        self.track_check = QCheckBox("自动重框")
+        style_checkbox(self.track_check)
+        self.track_check.setToolTip("只跟踪当前来源的摄像头。连续两次确认位置变化后更新，手动框选会关闭跟踪。")
+        self.track_check.toggled.connect(self._track_changed)
         self.pip_auto_button.setToolTip(
             "在二路画面里找解说摄像头的小窗并直接裁成画中画：按人脸大小和窗口边框估计，"
             "认不出就提示你手动框选。")
@@ -1500,6 +1546,7 @@ class Viewer(QDialog):
         self.pip_row.addWidget(self.pip_source, 1)
         self.pip_row.addWidget(self.pip_crop_button)
         self.pip_row.addWidget(self.pip_auto_button)
+        self.pip_row.addWidget(self.track_check)
         self.pip_row.addWidget(self.pip_hint)
         self.hidden_host_widgets = {}
         self.sidebar_style = None
@@ -1715,11 +1762,12 @@ class Viewer(QDialog):
         self.render_timer.setInterval(33)
         self.render_timer.timeout.connect(self.render)
         self.match_timer = QTimer(self)
-        self.match_timer.setInterval(500)
+        self.match_timer.setInterval(1000 if self.eco_mode else 500)
         self.match_timer.timeout.connect(self.analyse)
         self.results = Results()
         self.results.matched.connect(self._matched)
         self.results.completed.connect(self._analysis_finished)
+        self.results.tracked.connect(self._tracking_finished, Qt.QueuedConnection)
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(350)
@@ -2325,6 +2373,10 @@ class Viewer(QDialog):
         self.save_timer.start()
 
     def save(self):
+        for row in self.rows.values():
+            self._remember_pip(row)
+        self.context.set_setting("pip_memory", dict(self.pip_memory))
+        self.context.set_setting("eco_mode", self.eco_mode)
         self.context.set_setting("rooms", [row.preferences() for row in self.rows.values()])
         self.context.set_setting("main_room", self.main.currentData() or "")
         self.context.set_setting("automatic", self.automatic.isChecked())
@@ -2337,6 +2389,74 @@ class Viewer(QDialog):
             "corner": self.pip_corner,
             "width": self.pip_width,
         })
+
+    def set_eco_mode(self, enabled):
+        self.eco_mode = enabled
+        self.match_timer.setInterval(1000 if enabled else 500)
+        self.sync_picture()
+        self._configure_picture_budget()
+        self.changed()
+
+    def save_layout(self):
+        if not self.rows:
+            return "请先添加直播间，原布局已保留。"
+        self.context.set_setting("match_layout", {
+            "rooms": [row.preferences() for row in self.rows.values()],
+            "main": self.main.currentData(), "automatic": self.automatic.isChecked(),
+            "pip": self.pip_source.currentData(), "enabled": self.pip_enabled,
+            "panel_width": self.panel_width,
+        })
+        return f"已保存布局，共 {len(self.rows)} 路。"
+
+    def restore_layout(self):
+        if self.running:
+            return "请先停止播放，再恢复布局。"
+        saved = self.context.setting("match_layout", None)
+        if not saved:
+            return "还没有保存过布局。"
+        # Build all rows first so a missing platform cannot erase the current setup.
+        staged, qualities = {}, {}
+        try:
+            width = max(0, int(saved["panel_width"]))
+            automatic = bool(saved["automatic"])
+            for prefs in saved["rooms"]:
+                key = parse_room(prefs["room_id"], self.context.manager)
+                if key != prefs["room_id"] or key in staged:
+                    raise ValueError
+                row = RoomRow(self, key, prefs, COLORS[len(staged) % len(COLORS)],
+                              automatic=automatic)
+                staged[key] = row
+                qualities[key] = row.quality
+            if saved["main"] not in staged or (saved["pip"] and
+                    (saved["pip"] not in staged or saved["pip"] == saved["main"])):
+                raise ValueError
+            enabled = bool(saved["enabled"])
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            for row in staged.values():
+                row.deleteLater()
+            return "布局无效或平台未启用，已保留当前直播间。"
+
+        for key in list(self.rows):
+            self.remove_room(key)
+        self.automatic.setChecked(automatic)
+        self.rows = staged
+        for row in staged.values():
+            self.rows_layout.addWidget(row)
+        self.update_main_choices()
+        self.main.setCurrentIndex(self.main.findData(saved["main"]))
+        # Selecting the reference normally switches it to the highest quality.
+        self.prefer_highest = False
+        for key, row in self.rows.items():
+            row.quality = qualities[key]
+            row.quality_button.setCurrentData(row.quality, notify=False)
+        self.pip_source.setCurrentIndex(self.pip_source.findData(saved["pip"]))
+        self.pip_check.setChecked(enabled)
+        self.panel_width = width
+        self._apply_panel_width()
+        self._sync_sidebar_marks()
+        self.sync_picture()
+        self.changed()
+        return f"已恢复 {len(staged)} 路，点击开始播放。"
 
     def _buffer_reserve_changed(self):
         self.reserve_seconds = self.buffer_reserve.currentData()
@@ -2369,6 +2489,7 @@ class Viewer(QDialog):
             self.notice.setText("这位主播已经加入")
             return False
         options = dict(self.saved_rooms.get(room_id, {}))
+        options.update(self.pip_memory.get(room_id, {}))
         options.update(preferences or {})
         row = RoomRow(self, room_id, options, COLORS[len(self.rows) % len(COLORS)])
         self.rows[room_id] = row
@@ -2454,6 +2575,8 @@ class Viewer(QDialog):
         # Poll twice per source frame: Qt paint/chat work can delay a timer by
         # several milliseconds. The audio clock still owns playback speed.
         interval = max(4, int(500 / getattr(row.decoder, "fps", 30))) if row is not None else 33
+        if self.eco_mode:
+            interval = max(interval, 34)
         if self.render_timer.interval() != interval:
             self.render_timer.setInterval(interval)
         tile = self.picture
@@ -2540,6 +2663,7 @@ class Viewer(QDialog):
         live_clock = self.live_clock()
         was_replaying = self.replay.active
         if self.replay.seek(stamp, now, self.replay_histories()):
+            self._reset_tracking()
             if not was_replaying:
                 self._replay_live_anchor = live_clock - self.audio.correction
                 self._replay_live_updated = now
@@ -2576,14 +2700,21 @@ class Viewer(QDialog):
         self.prefer_highest = False
         row.quality = int(quality)
         row.quality_button.setCurrentData(row.quality, notify=False)
+        self._reconnect_row(row)
+        self.changed()
+
+    def _reconnect_row(self, row):
+        if not self.running or self.rows.get(row.room_id) is not row:
+            return
         if row.room_id == self.main.currentData():
             self._reload_picture()
-        elif self.running:
+        else:
             self._stop_row(row)
             self.sources.pop(row.room_id, None)
             self._start_row(row)
             self.generation += 1
-        self.changed()
+            if self.alignment.automatic:
+                self._queue_rematch(row)
 
     def _quality_changed(self, _room, quality):
         row = self.rows.get(self.main.currentData())
@@ -2731,6 +2862,7 @@ class Viewer(QDialog):
 
     def remove_room(self, room_id):
         row = self.rows.pop(room_id)
+        self._remember_pip(row)
         self.rematch_rooms.discard(room_id)
         self.rematch_admit.discard(room_id)
         self.independent_shifts.pop(room_id, None)
@@ -2871,6 +3003,9 @@ class Viewer(QDialog):
         self.match_timer.start()
 
     def _start_row(self, row):
+        if row.room_id == self.pip_room:
+            self._reset_tracking()
+            self.canvas.clear_pip()
         row.large_candidate = None
         row.paused = False
         row.sync_state = "准备缓存"
@@ -2980,6 +3115,8 @@ class Viewer(QDialog):
 
     def _reset(self, row, worker):
         if self._valid(row, worker):
+            if row.room_id == self.pip_room:
+                self._reset_tracking()
             row.large_candidate = None
             previous = getattr(row.decoder.history, 'previous', None)
             position = self.live_clock() + self.shifts().get(row.room_id, 0)
@@ -3398,6 +3535,7 @@ class Viewer(QDialog):
         eligible = []
         chat_budget = min(80, max(1, 200 // max(1, len(self.rows))))
         for room_id, row in self.rows.items():
+            row.show_offset(shown_shifts)
             bounds = row.decoder.history.bounds_at(clock + shifts[room_id]) if row.decoder is not None else None
             text = ""
             if bounds:
@@ -3470,6 +3608,8 @@ class Viewer(QDialog):
                     megabytes = max(1, 128 // comparisons)
                 else:
                     megabytes = max(1, (64 if comparisons else 128) // inactive)
+                if self.eco_mode:
+                    megabytes = max(1, megabytes // 2)
                 reader.configure(megabytes * 1024 * 1024, getattr(row.decoder, "fps", 30), active=visible)
 
     def analyse(self):
@@ -3834,6 +3974,8 @@ class Viewer(QDialog):
 
     def _pip_geometry_changed(self, _x, _y, _width, _height):
         self.pip_rect = self.canvas.pip_rect
+        if self.pip_room in self.rows:
+            self.rows[self.pip_room].pip_rect = self.pip_rect
         self.changed()
 
     def _keep_pip_centre(self, previous, current):
@@ -3879,16 +4021,34 @@ class Viewer(QDialog):
         top = min(max(0.0, centre_y - wanted / 2.0), max(0.0, 1.0 - wanted))
         self.pip_rect = (centre_x - width / 2.0, top, width, wanted)
 
+    def _remember_pip(self, row):
+        self.pip_memory.pop(row.room_id, None)
+        self.pip_memory[row.room_id] = row.pip_preferences()
+        while len(self.pip_memory) > 128:
+            del self.pip_memory[next(iter(self.pip_memory))]
+
+    def _select_pip(self, key):
+        row = self.rows.get(key)
+        if key != self.pip_room or not self.pip_enabled or not row:
+            self._reset_tracking()
+            self.canvas.clear_pip()
+        if row:
+            self.pip_room = key
+            self.pip_rect = row.pip_rect
+        self.track_check.blockSignals(True)
+        self.track_check.setChecked(bool(row and row.track_camera))
+        self.track_check.blockSignals(False)
+        self.track_check.setEnabled(self.pip_enabled and bool(row))
+
     def _read_pip(self):
         self.pip_enabled = self.pip_check.isChecked()
         data = self.pip_source.currentData()
-        if data:
-            self.pip_room = str(data)
-        self.pip_source.setEnabled(self.pip_enabled)
-        self.pip_crop_button.setEnabled(self.pip_enabled and bool(self.pip_room))
-        self.pip_auto_button.setEnabled(self.pip_enabled and bool(self.pip_room))
+        self._select_pip(data)
+        self.pip_source.setEnabled(self.pip_enabled and bool(data))
+        self.pip_crop_button.setEnabled(self.pip_enabled and bool(data))
+        self.pip_auto_button.setEnabled(self.pip_enabled and bool(data))
         self.pip_hint.setEnabled(self.pip_enabled)
-        if self.pip_enabled and not self.pip_room:
+        if self.pip_enabled and not data:
             self.notice.setText("画中画没有可选来源：请再拖入至少一位主播，或先取消勾选")
         self._sync_pip_geometry()
 
@@ -3899,22 +4059,77 @@ class Viewer(QDialog):
 
     def _update_pip_choices(self):
         reference = self.alignment.reference
-        items = [(key, row.label()) for key, row in self.rows.items() if key != reference]
+        items = [(key, f"画中画 · {row.label()}") for key, row in self.rows.items() if key != reference]
         current = [(self.pip_source.itemData(index), self.pip_source.itemText(index))
                    for index in range(self.pip_source.count())]
         if current != items:
             self.pip_source.blockSignals(True)
             self.pip_source.clear()
             for key, label in items:
-                self.pip_source.addItem(f"画中画 · {label}", key)
+                self.pip_source.addItem(label, key)
             index = self.pip_source.findData(self.pip_room)
             self.pip_source.setCurrentIndex(index if index >= 0 else (0 if items else -1))
             self.pip_source.blockSignals(False)
-        self.pip_room = str(self.pip_source.currentData() or self.pip_room)
-        self.pip_source.setEnabled(self.pip_enabled and bool(items))
-        self.pip_crop_button.setEnabled(self.pip_enabled and bool(self.pip_room))
-        self.pip_auto_button.setEnabled(self.pip_enabled and bool(self.pip_room))
-        self._sync_pip_geometry()
+        self._read_pip()
+
+    def _reset_tracking(self):
+        self.track_token = object()
+        self.track_frames = []
+        self.track_key = self.track_pending = None
+        self.track_next = 0.
+
+    def _track_changed(self, enabled):
+        self._reset_tracking()
+        row = self.rows.get(self.pip_room)
+        if row:
+            row.track_camera = enabled
+            self.changed()
+
+    def _sample_camera(self, row):
+        if self.replay.active or row.paused or self.canvas.pip_drag:
+            if self.track_frames or self.track_pending or self.track_key is not None:
+                self._reset_tracking()
+            return
+        now = time.monotonic()
+        if self.tracking_busy or now < self.track_next or self.canvas.pip_key == self.track_key:
+            return
+        self.track_next = now + .2
+        frame = self._pip_thumb(self.canvas.pip_image)
+        if frame is None:
+            return
+        self.track_key = self.canvas.pip_key
+        self.track_frames.append(frame)
+        if len(self.track_frames) < 3:
+            return
+        frames, self.track_frames = self.track_frames, []
+        self.track_next = now + (12 if self.eco_mode else 6)
+        self.tracking_busy = True
+        token, results = self.track_token, self.results
+
+        def detect():
+            try:
+                result = detect_auto_crop(frames, faces=True)
+            except Exception:
+                result = (None, 0.)
+            results.tracked.emit(token, result)
+
+        threading.Thread(target=detect, daemon=True, name="match-camera").start()
+
+    @Slot(object, object)
+    def _tracking_finished(self, token, result):
+        self.tracking_busy = False
+        row = self.rows.get(self.pip_active_room())
+        if (token is not self.track_token or not row or not row.track_camera or not row.decoder
+                or row.paused or self.replay.active or self.canvas.pip_drag or not self.running):
+            return
+        rect, self.track_pending = stable_change(row.pip_crop, self.track_pending, *result)
+        if rect is not None:
+            self._keep_pip_centre(row.pip_crop, rect)
+            row.pip_crop = rect
+            row.pip_rect = self.pip_rect
+            self._sync_pip_geometry()
+            self.canvas.update()
+            self.changed()
 
     @staticmethod
     def _pip_thumb(image, width=960, height=540):
@@ -4006,10 +4221,13 @@ class Viewer(QDialog):
         # The decoder cannot always hand back past frames, but the canvas already
         # shows what the viewer sees, so sample it a few times instead.
         frames = []
-        self._auto_grab_frames(row, frames, 4)
+        self._reset_tracking()
+        self._auto_grab_frames(row, frames, 4, self.track_token)
 
-    def _auto_grab_frames(self, row, frames, left):
+    def _auto_grab_frames(self, row, frames, left, token):
         """Take one canvas snapshot now and keep sampling for a few hundred ms."""
+        if token is not self.track_token or self.rows.get(self.pip_active_room()) is not row:
+            return
         image = getattr(self.canvas, "pip_image", None)
         if image is not None and not image.isNull():
             try:
@@ -4017,7 +4235,7 @@ class Viewer(QDialog):
             except Exception as error:
                 self._auto_pip_log(f"缩略图失败：{error!r}")
         if left > 1:
-            QTimer.singleShot(140, lambda: self._auto_grab_frames(row, frames, left - 1))
+            QTimer.singleShot(140, lambda: self._auto_grab_frames(row, frames, left - 1, token))
             return
         self._auto_pip_crop_for(row, frames=frames)
 
@@ -4057,6 +4275,8 @@ class Viewer(QDialog):
         previous = tuple(row.pip_crop)
         row.pip_crop = clamp_auto_crop(rect)
         self._keep_pip_centre(previous, row.pip_crop)
+        row.pip_rect = self.pip_rect
+        self._reset_tracking()
         if not self.pip_enabled:
             self.pip_check.setChecked(True)
         self._sync_pip_geometry()
@@ -4080,6 +4300,9 @@ class Viewer(QDialog):
         previous = tuple(row.pip_crop)
         row.pip_crop = rect
         self._keep_pip_centre(previous, rect)
+        row.pip_rect = self.pip_rect
+        self._reset_tracking()
+        self.track_check.setChecked(False)
         self._sync_pip_geometry()
         self.render()
         self.changed()
@@ -4091,7 +4314,7 @@ class Viewer(QDialog):
             return
         row = self.rows[room_id]
         self._sync_pip_geometry()
-        if row.decoder is None:
+        if row.decoder is None or room_id not in shifts:
             self.canvas.clear_pip()
             return
         timestamp = clock + shifts[room_id]
@@ -4103,6 +4326,8 @@ class Viewer(QDialog):
             # still running, and clearing here would make the inset flicker.
             return
         self.canvas.set_pip(picture)
+        if row.track_camera:
+            self._sample_camera(row)
 
     def _suppress_host_audio(self):
         players = getattr(self.context.window, "players", {})
@@ -4150,6 +4375,7 @@ class Viewer(QDialog):
         row.refresh_status()
 
     def stop(self):
+        self._reset_tracking()
         self.analysis_serial += 1
         self.late_buffer = LateBuffer(self.reserve_seconds)
         self.late_notice.hide()

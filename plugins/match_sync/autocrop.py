@@ -26,6 +26,8 @@ real window border.
 """
 from __future__ import annotations
 
+import threading
+
 import numpy as np
 
 try:  # the host ships opencv-python-headless; keep the module importable anyway
@@ -82,7 +84,25 @@ def _cascades():
     return _saved_cascades
 
 
+_detector_lock = threading.Lock()
+
+
+def stable_change(current, pending, rect, confidence):
+    """Return (confirmed, next pending). Reject jitter and single-batch false positives."""
+    if rect is None or confidence < 2 / 3 or _overlap(current, rect) >= .55:
+        return None, None
+    if pending is not None and _overlap(pending, rect) >= .65:
+        return clamp(rect), None
+    return None, rect
+
+
 def detect(frames, faces=True):
+    # The cached OpenCV classifiers are shared with the manual crop button.
+    with _detector_lock:
+        return _detect(frames, faces)
+
+
+def _detect(frames, faces=True):
     """Return ``(rect, confidence)`` for the talker camera, or ``(None, 0.0)``.
 
     ``frames`` is a sequence of grayscale images of the same size. Two or three
