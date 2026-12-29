@@ -188,7 +188,8 @@ class ViewerWiringTests(unittest.TestCase):
         for text in ('self.pip_crop_button.clicked.connect(self._pip_crop_clicked)',
                      'self.track_check.toggled.connect(self._track_changed)',
                      'row.pip_crop = rect', 'self._keep_pip_centre(previous, rect)',
-                     'result = detect_auto_crop(frames, reference=reference)',
+                     'result = detect_auto_crop(frames, reference=reference,',
+                     'inset_only=inset_only, anchor=anchor)',
                      'stable_change(row.pip_crop, self.track_pending, *result)'):
             with self.subTest(text=text):
                 self.assertIn(text, self.source)

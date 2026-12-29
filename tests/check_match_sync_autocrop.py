@@ -1,4 +1,4 @@
-"""Checks for the talker camera detector behind the "自动框选" button."""
+"""Checks for the talker camera detector behind the automatic cropping switch."""
 from __future__ import annotations
 
 import importlib.util
@@ -81,6 +81,54 @@ class DetectorTests(unittest.TestCase):
                                lambda frames: [{"box": face, "frames": len(frames)}]):
             rect, _confidence = AUTOCROP.detect([frame], faces=True)
         self.assertIsNone(rect)
+
+
+@unittest.skipIf(AUTOCROP.cv2 is None, "OpenCV required for crop resampling")
+class InsetTests(unittest.TestCase):
+    def test_find_window_before_small_face_on_different_edges(self):
+        for x, y, w, h in [(0, 217, 169, 95), (0, 230, 130, 97), (832, 208, 128, 72),
+                           (212, 461, 140, 79), (300, 0, 160, 90)]:
+            with self.subTest(window=(x, y, w, h)):
+                frame = picture(960, 540, (x, y, w, h))
+                face = [(110., 60., 34., 42.)]
+                with mock.patch.object(AUTOCROP, "_faces", return_value=face):
+                    box, confidence = AUTOCROP.detect([frame] * 3, inset_only=True)
+                self.assertIsNotNone(box)
+                self.assertGreaterEqual(confidence, 2/3)
+                self.assertGreater(overlap(box, (x/960, y/540, w/960, h/540)), .92)
+
+    def test_confirmed_background_handles_head_turn_but_not_new_game_content(self):
+        frame = picture(960, 540, (0, 216, 160, 90))
+        saved = (0., .4, 160/960, 90/540)
+        anchor = saved, AUTOCROP.inset_background(frame, saved)
+        with mock.patch.object(AUTOCROP, "_faces", return_value=[]):
+            self.assertEqual(AUTOCROP.detect([frame] * 3, inset_only=True, anchor=anchor), (saved, 1.))
+            self.assertEqual(AUTOCROP.detect([frame] * 3, reference=frame, inset_only=True,
+                                             anchor=anchor), (None, 0.))
+            other = picture(960, 540, (0, 216, 160, 90), level=100)
+            self.assertEqual(AUTOCROP.detect([other] * 3, inset_only=True, anchor=anchor), (None, 0.))
+
+    def test_broadcast_copy_and_unframed_faces_are_ignored(self):
+        frame = picture(960, 540, (832, 208, 128, 72))
+        flat = np.full_like(frame, 55)
+        with mock.patch.object(AUTOCROP, "_faces", return_value=[(104., 60., 30., 41.)]):
+            self.assertEqual(AUTOCROP.detect([frame] * 3, reference=frame, inset_only=True), (None, 0.))
+            self.assertEqual(AUTOCROP.detect([flat] * 3, inset_only=True), (None, 0.))
+
+    def test_face_must_persist_inside_camera_and_not_be_a_portrait_pair(self):
+        frame = picture(960, 540, (0, 216, 160, 90))
+        face = (105., 60., 34., 42.)
+        for results in [([face], [], []), ([face, (210., 58., 32., 40.)],) * 3]:
+            with mock.patch.object(AUTOCROP, "_faces", side_effect=results):
+                self.assertEqual(AUTOCROP.detect([frame] * 3, inset_only=True), (None, 0.))
+
+    def test_same_side_shift_is_not_ignored_as_jitter(self):
+        first, moved = (.85, .32, .15, .15), (.85, .36, .15, .15)
+        _, pending = AUTOCROP.stable_change(first, None, moved, 1.)
+        self.assertEqual(pending, moved)
+        confirmed, _ = AUTOCROP.stable_change(first, pending, moved, 1.)
+        np.testing.assert_allclose(confirmed, moved)
+        self.assertEqual(AUTOCROP.stable_change(first, None, (.85, .323, .15, .15), 1.), (None, None))
 
 
 class GeometryTests(unittest.TestCase):

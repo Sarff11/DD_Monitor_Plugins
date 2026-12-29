@@ -33,12 +33,12 @@ python tools/build_plugins.py
 
 ```powershell
 python tests/check_contributing.py
-python tests/check_packages.py --host <DD监控室CE 源码目录>
+python tests/check_packages.py --host <DD监控室CE 源码目录> --plugin match_sync
 python tests/check_match_sync_pip.py
 python -m compileall -q plugins tests tools
 ```
 
-- `check_packages.py` 会装载宿主插件管理器，验证清单、版本、包内文件、五平台注册与源码一致性；需要宿主依赖与本机可用的 libmpv。
+- `check_packages.py` 会装载宿主插件管理器，验证本次发布插件的清单、版本、包内文件、安装、加载与源码一致性；需要宿主依赖与本机可用的 libmpv。不带 --plugin 会额外验证旧版全套插件和五个平台，需使用支持这些旧插件的宿主。
 - 校验不通过就不打 Tag：发布说明、清单与安装包必须互相对应。
 - 记录产物的 `SHA256` 与字节数，供发布说明与后续核对使用。
 

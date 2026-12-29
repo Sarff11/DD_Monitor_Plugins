@@ -51,7 +51,7 @@ def _load_yunet():
             / "face_detection_yunet_2023mar.onnx")
     weights = np.frombuffer(path.read_bytes(), dtype=np.uint8)
     return cv2.FaceDetectorYN.create("onnx", weights, np.empty(0, dtype=np.uint8),
-                                     (320, 320), .68, .3, 100)
+                                     (320, 320), .50, .3, 100)
 
 
 def _yunet():
@@ -94,7 +94,7 @@ _detector_lock = threading.Lock()
 
 def stable_change(current, pending, rect, confidence):
     """Return (confirmed, next pending). Reject jitter and single-batch false positives."""
-    if rect is None or confidence < 2 / 3 or _overlap(current, rect) >= .55:
+    if rect is None or confidence < 2 / 3 or _overlap(current, rect) >= .82:
         return None, None
     if tuple(current) == FULL:
         # The first batch already requires a face in at least two distinct frames.
@@ -104,13 +104,13 @@ def stable_change(current, pending, rect, confidence):
     return None, rect
 
 
-def detect(frames, faces=True, reference=None):
+def detect(frames, faces=True, reference=None, *, inset_only=False, anchor=None):
     # The detector's input size and cached classifiers are mutable.
     with _detector_lock:
-        return _detect(frames, faces, reference)
+        return _detect(frames, faces, reference, inset_only, anchor)
 
 
-def _detect(frames, faces=True, reference=None):
+def _detect(frames, faces=True, reference=None, inset_only=False, anchor=None):
     """Return ``(rect, confidence)`` for the talker camera, or ``(None, 0.0)``.
 
     ``frames`` is a sequence of grayscale images of the same size. Two or three
@@ -120,6 +120,10 @@ def _detect(frames, faces=True, reference=None):
     if not faces or len(prepared) < 2:
         # One frame cannot separate the talker from a face inside the game.
         return None, 0.0
+    if inset_only:
+        # Only an embedded webcam counts here. Falling back to a bare face can
+        # select the broadcast player's close-up when the commentator looks away.
+        return _detect_inset(prepared[-3:], reference, anchor)
     clusters = _face_clusters(prepared)
     if clusters and reference is not None and reference.shape == prepared[-1].shape and _yunet():
         # The same player camera in both broadcasts belongs to the game feed.
@@ -158,6 +162,155 @@ def _detect(frames, faces=True, reference=None):
     rect = _camera_edges(np.mean(prepared, axis=0), rect)
     confidence = min(1.0, float(cluster["frames"]) / max(1.0, float(len(prepared))))
     return clamp(rect), confidence
+
+
+def _seams(image):
+    """Contrast between two-pixel bands. Limit the effect of individual glyphs."""
+    return np.minimum(np.abs(image[2:-1] + image[3:] - image[:-3] - image[1:-2]) * .5, 50.)
+
+
+def _edge_windows(gray, transpose):
+    """Rank three-sided camera insets. Transpose to inspect the top and bottom."""
+    if transpose:
+        gray = gray.T
+    height, width = gray.shape
+    low = round(width * .11)
+    high = round(width * .32)
+    if low < 20 or height < 80:
+        return []
+    widths = np.arange(low, high + 1)
+    candidates = []
+    for right, side in ((False, gray), (True, gray[:, ::-1])):
+        strip = side[:, :high + 2 + low // 2]
+        rows = _seams(strip)
+        profile = rows[:, 3:low - 3].mean(axis=1)
+        peaks = np.flatnonzero((profile[1:-1] >= 11) & (profile[1:-1] > profile[:-2])
+                               & (profile[1:-1] >= profile[2:])) + 1
+        peaks = np.sort(peaks[profile[peaks].argsort()[-40:]]) + 2
+        mirrored = _seams(side[:, -low:]).mean(axis=1)
+        # Prefix sums let each proposed edge be measured over its full length.
+        sums = rows.cumsum(axis=1)
+        horizontal = sums[:, widths - 1] / widths
+        beyond = (sums[:, widths + low // 2] - sums[:, widths]) / (low // 2)
+        vertical = _seams(strip.T).T[:, widths - 2].cumsum(axis=0)
+        tops, bottoms = np.triu_indices(len(peaks), 1)
+        sizes = peaks[bottoms] - peaks[tops]
+        valid = (sizes >= height * .10) & (sizes <= height * .42)
+        top, bottom = peaks[tops[valid]], peaks[bottoms[valid]]
+        h = (bottom - top)[:, None]
+        first, last = horizontal[top - 2], horizontal[bottom - 2]
+        inside = (vertical[bottom - 3] - vertical[top + 1]) / (h - 4)
+        ratio = h / widths if transpose else widths / h
+        distance = np.minimum(abs(ratio / (4 / 3) - 1), abs(ratio / (16 / 9) - 1))
+        extra = np.maximum(beyond[top - 2], beyond[bottom - 2])
+        scores = (.39 * (first + last) + .22 * inside) * np.maximum(0., 1 - 4 * distance) - .34 * extra
+        # Prefer wide video to subwindows framed by the chair or a monitor.
+        scores += np.where(abs(ratio / (16 / 9) - 1) < .055, 5., 0.)
+        scores[np.minimum(np.minimum(first, last), inside) < 5] = 0
+        # A broadcast's roster normally repeats the same separators on both sides.
+        twins = np.minimum(mirrored[top - 2], mirrored[bottom - 2])
+        scores -= .4 * twins[:, None]
+        taken = []
+        for index in scores.max(axis=1).argsort()[::-1]:
+            j = scores[index].argmax()
+            score = float(scores[index, j])
+            if score < 20:
+                break
+            w = int(widths[j])
+            x = width - w if right else 0
+            rect = x / width, float(top[index] / height), w / width, float(h[index, 0] / height)
+            if any(_overlap(rect, other) >= .70 for other in taken):
+                continue
+            taken.append(rect)
+            if transpose:
+                # The centre of the score strip usually carries the active player.
+                # A horizontal line continuing outside the box is another HUD cue.
+                margin = low // 2
+                lo, hi = max(0, top[index] - margin), min(height - 1, bottom[index] + margin)
+                continuation = (vertical[hi, j] - vertical[bottom[index] - 1, j]
+                                + vertical[top[index], j] - vertical[lo, j]) / (2 * margin)
+                score -= .4 * continuation
+                if top[index] < height * .5 < bottom[index]:
+                    score -= 15
+                rect = rect[1], rect[0], rect[3], rect[2]
+            candidates.append((score, rect))
+            if len(taken) >= 4:
+                break
+    return candidates
+
+
+def _region(frame, rect):
+    height, width = frame.shape
+    x, y, w, h = [round(v * s) for v, s in zip(rect, (width, height, width, height))]
+    return np.s_[y:y + h, x:x + w]
+
+
+def inset_background(frame, rect):
+    """Small border-only sample of a confirmed window. Never persisted."""
+    image = frame[_region(frame, rect)]
+    small = cv2.resize(image.astype(np.float32), (32, 18), interpolation=cv2.INTER_AREA)
+    return np.concatenate((small[:3].ravel(), small[3:, :5].ravel(), small[3:, -5:].ravel()))
+
+
+def _inset_confidence(frames, rect, reference, score):
+    """Verify a single, persistent face inside the proposed window, not in a roster."""
+    region = _region(frames[-1], rect)
+    h, w = frames[-1][region].shape
+    if reference is not None and reference.shape == frames[-1].shape:
+        if np.abs(reference[region] - frames[-1][region]).mean() < 9:
+            return 0.
+    # Flat white graphics and cartoon badges can resemble faces at small sizes.
+    if np.mean(frames[-1][region] >= 237) > .36:
+        return 0.
+    # A small or partly obscured face is easier to find after upscaling the inset.
+    # The relaxed threshold is restricted to well-defined, multi-frame windows.
+    size = 320, round(320 * h / w)
+    previous = []
+    for index, frame in enumerate(frames):
+        crop = cv2.resize(frame[region].astype(np.uint8), size, interpolation=cv2.INTER_CUBIC)
+        boxes = [b for b in _faces(crop, threshold=.5 if score >= 31 else .68)
+                 if b[3] >= size[1] * .14]
+        if len(boxes) == 1:
+            left, top, fw, fh = box = boxes[0]
+            if (.085 < (left + fw / 2) / size[0] < .915 and
+                    .14 < (top + fh / 2) / size[1] < .72 and fh < size[1] * .78):
+                if any(_nearby(other, box) for other in previous):
+                    return min(1., 2 / len(frames))
+                previous.append(box)
+        if not previous and index == len(frames) - 2:
+            break
+    return 0.
+
+
+def _detect_inset(frames, reference, anchor):
+    gray = np.mean(frames, axis=0)
+    windows = _edge_windows(gray, False) + _edge_windows(gray, True)
+    if anchor is not None:
+        saved, background = anchor
+        if any(_overlap(saved, rect) >= .82 for _, rect in windows):
+            # A head turn can hide the face without changing the frame or the room.
+            region = _region(gray, saved)
+            shared = (reference is not None and reference.shape == gray.shape and
+                      np.abs(reference[region] - frames[-1][region]).mean() < 9)
+            if not shared and np.mean(np.abs(inset_background(gray, saved) - background)) < 15:
+                return saved, 1.
+    windows.sort(reverse=True)
+    for score, rect in windows[:7]:
+        if score < 22:
+            break
+        # A row of equally tall boxes aligned along the bottom is the team HUD.
+        x, y, w, h = rect
+        if y + h >= .999 and sum(abs(oy - y) < .008 and abs(ox - x) > .65 * w
+                                  for _, (ox, oy, _, _) in windows) >= 2:
+            continue
+        # Avoid selecting a fragment of a larger, better supported window.
+        if any(better > score + 3 and _overlap(other, rect) > .35
+               for better, other in windows):
+            continue
+        confidence = _inset_confidence(frames, rect, reference, score)
+        if confidence:
+            return clamp(rect), confidence
+    return None, 0.
 
 
 def _camera_edges(gray, rect):
@@ -282,7 +435,7 @@ def _face_clusters(frames):
     return confident
 
 
-def _faces(gray):
+def _faces(gray, *, threshold=.68):
     detector = _yunet()
     if detector:
         height, width = gray.shape[:2]
@@ -290,7 +443,8 @@ def _faces(gray):
         _, boxes = detector.detect(cv2.cvtColor(gray.astype(np.uint8), cv2.COLOR_GRAY2BGR))
         # Tiny fixed portraits in team lists are not commentator cameras.
         return [] if boxes is None else [tuple(map(float, box[:4])) for box in boxes
-                                          if box[3] >= max(12, height * .043)]
+                                          if box[3] >= max(12, height * .043)
+                                          and (len(box) < 15 or box[14] >= threshold)]
     cascades = _cascades()
     if not cascades:
         return []

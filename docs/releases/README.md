@@ -20,6 +20,7 @@
 
 | 版本 | 本地说明 | GitHub 来源 |
 | --- | --- | --- |
+| 2.0r11 | [2.0r11](RELEASE-match-sync-v2.0r11.md) | [match-sync-v2.0r11](https://github.com/Sarff11/DD_Monitor_Plugins/releases/tag/match-sync-v2.0r11) |
 | 2.0r10 | [2.0r10](RELEASE-match-sync-v2.0r10.md) | 自动定位副画面摄像头 |
 | 2.0r9 | [2.0r9](RELEASE-match-sync-v2.0r9.md) | 功能中心入口修复，待实机重启验收 |
 | 2.0r8 | [2.0r8](RELEASE-match-sync-v2.0r8.md) | 本地测试包，待实机验收 |

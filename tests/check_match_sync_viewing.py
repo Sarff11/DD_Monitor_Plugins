@@ -66,6 +66,7 @@ class Viewing(unittest.TestCase):
         self.assertEqual(other.canvas.pip_rect, LEFT)
         self.assertEqual(other.canvas.pip_crop, RIGHT)
         self.assertTrue(other.track_check.isChecked())
+        self.assertTrue(other.canvas.pip_waiting)
 
     def test_old_position_only_migrates_to_original_room(self):
         self.settings["pip"] = {"enabled": True, "room": "33", "rect": list(LEFT)}
@@ -189,12 +190,108 @@ class Viewing(unittest.TestCase):
         self.v.track_check.click()
         self.assertFalse(self.v.canvas.pip_box.isEmpty())
 
+    def test_douyu_alias_and_room_use_the_same_camera_mode(self):
+        row = self._start_camera()
+        image = QImage(960, 540, QImage.Format_RGB32)
+        image.fill(0x203040)
+        for key in ("douyu:6657", "douyu:6979222", "6657", "douyu:178432"):
+            self.v._reset_tracking()
+            with self.subTest(room=key), patch.object(row, "room_id", key), \
+                    patch.object(viewer, "camera_available", return_value=True), \
+                    patch.object(viewer, "detect_auto_crop", return_value=(None, 0.)) as detect:
+                self._feed_camera([image] * 3)
+                self.assertEqual(detect.call_args.kwargs["inset_only"],
+                                 key in ("douyu:6657", "douyu:6979222"))
+
+    def test_inset_requires_periodic_reacquisition_and_hides_previous_position(self):
+        v = self.v
+        row = self._start_camera()
+        img = QImage(960, 540, QImage.Format_RGB32)
+        img.fill(0x203040)
+        with patch.object(row, "room_id", "douyu:6979222"), \
+                patch.object(viewer, "camera_available", return_value=True), \
+                patch.object(viewer, "detect_auto_crop", return_value=(LEFT, 1.)) as detect:
+            self._feed_camera([img] * 3)
+            self.assertIsNotNone(v.track_anchor)
+            v.track_anchor_until = 0.
+            detect.return_value = (RIGHT, 1.)
+            self._feed_camera([img] * 3)
+            self.assertIsNone(detect.call_args.kwargs["anchor"])
+            self.assertTrue(v.canvas.pip_waiting)
+            self._feed_camera([img] * 3)
+            self.assertFalse(v.canvas.pip_waiting)
+            self.assertEqual(row.pip_crop, RIGHT)
+            v.track_check.click()
+            self.assertIsNone(v.track_anchor)
+
     def test_failed_first_batch_retries_quickly_without_showing_the_full_feed(self):
         self._start_camera()
         self.v._tracking_finished(self.v.track_token, (None, 0))
         self.assertIn("重试", self.v.pip_hint.text())
         self.assertLessEqual(self.v.track_next - time.monotonic(), 1.1)
         self.assertTrue(self.v.canvas.pip_waiting)
+
+    def test_saved_crop_needs_confirmation_after_enabling_and_switching_back(self):
+        v = self.v
+        v.rows["22"].pip_crop = LEFT
+        row = self._start_camera()
+        image = QImage(320, 180, QImage.Format_RGB32)
+        image.fill(0)
+        v.canvas.set_pip((1, image))
+        self.assertTrue(v.canvas.pip_box.isEmpty())
+        v._tracking_finished(v.track_token, (LEFT, .5))
+        self.assertTrue(v.canvas.pip_waiting)
+        v._tracking_finished(v.track_token, (LEFT, 2/3))
+        self.assertFalse(v.canvas.pip_box.isEmpty())
+        v.track_check.click()
+        self.assertFalse(v.canvas.pip_box.isEmpty())
+        v.track_check.click()
+        self.assertTrue(v.canvas.pip_box.isEmpty())
+        v._tracking_finished(v.track_token, (LEFT, 1.))
+        self.assertFalse(v.canvas.pip_waiting)
+        v.running = False
+        self.source("33")
+        self.source("22")
+        self.assertTrue(v.canvas.pip_waiting)
+        self.assertEqual(row.pip_crop, LEFT)
+
+    def test_new_stream_hides_old_event_crop_until_new_position_is_stable(self):
+        v = self.v
+        row = self._start_camera()
+        token = v.track_token
+        v._tracking_finished(token, (LEFT, 1.))
+        self.assertFalse(v.canvas.pip_waiting)
+        with patch.object(viewer, "Decoder"), patch.object(v, "_start_chat"):
+            v._start_row(row)
+        self.assertTrue(v.canvas.pip_waiting)
+        v._tracking_finished(token, (LEFT, 1.))
+        self.assertTrue(v.canvas.pip_waiting)
+        v._tracking_finished(v.track_token, (RIGHT, 1.))
+        self.assertTrue(v.canvas.pip_waiting)
+        self.assertEqual(row.pip_crop, LEFT)
+        v._tracking_finished(v.track_token, (RIGHT, 1.))
+        self.assertFalse(v.canvas.pip_waiting)
+        self.assertEqual(row.pip_crop, RIGHT)
+
+    def test_brief_miss_keeps_verified_crop_but_repeated_loss_hides_it(self):
+        v = self.v
+        row = self._start_camera()
+        image = QImage(320, 180, QImage.Format_RGB32)
+        image.fill(0)
+        v.canvas.set_pip((1, image))
+        v._tracking_finished(v.track_token, (LEFT, 1.))
+        v._tracking_finished(v.track_token, (None, 0))
+        self.assertFalse(v.canvas.pip_box.isEmpty())
+        self.assertLessEqual(v.track_next - time.monotonic(), 1.1)
+        v._tracking_finished(v.track_token, (LEFT, 1.))
+        v._tracking_finished(v.track_token, (None, 0))
+        self.assertFalse(v.canvas.pip_box.isEmpty())
+        v._tracking_finished(v.track_token, (None, 0))
+        self.assertTrue(v.canvas.pip_box.isEmpty())
+        self.assertLessEqual(v.track_next - time.monotonic(), 1.1)
+        self.assertEqual(row.pip_crop, LEFT)
+        v._tracking_finished(v.track_token, (LEFT, 1.))
+        self.assertFalse(v.canvas.pip_box.isEmpty())
 
     def test_detector_error_preserves_existing_crop(self):
         self.v.rows["22"].pip_crop = LEFT

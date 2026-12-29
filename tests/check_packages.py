@@ -15,6 +15,8 @@ from build_plugins import build  # noqa: E402
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", type=Path, required=True)
+    parser.add_argument("--plugin", choices=["match_sync"],
+                        help="仅验证本 Fork 发布的比赛二路，跳过新版宿主已内置或拆分的旧插件")
     args = parser.parse_args()
     sys.path.insert(0, str(args.host.resolve()))
     os.chdir(args.host.resolve())  # Resolve the host's bundled VLC DLLs on Windows.
@@ -22,6 +24,8 @@ def main():
     from ddm.plugins import PluginManager
     versions = {path.parent.name: json.loads(path.read_text(encoding="utf-8"))["version"]
                 for path in (ROOT / "plugins").glob("*/plugin.json")}
+    if args.plugin:
+        versions = {args.plugin: versions[args.plugin]}
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     # The root readme only documents the plugin this fork maintains; the other
     # manifests are validated through their own packages below.
@@ -34,8 +38,10 @@ def main():
     assert notes.read_text(encoding="utf-8").startswith(f"# 比赛二路同步 v{match_version}\n")
     display_names = {"domestic_live": "国内直播平台", "global_live": "海外直播平台", "match_sync": "比赛二路同步", "bili_live": "B站直播互动"}
     with tempfile.TemporaryDirectory() as directory:
-        manager = PluginManager(plugins_dir=directory, enabled=[])
+        manager = PluginManager(plugins_dir=directory, enabled=list(versions))
         for path in build():
+            if args.plugin and path.name != f"{args.plugin}-{versions[args.plugin]}.zip":
+                continue
             with zipfile.ZipFile(path) as archive:
                 assert archive.testzip() is None
                 plugin_id = path.name.rsplit("-", 1)[0]
@@ -62,17 +68,19 @@ def main():
         manager.load()
         assert len(manager.plugins) == len(versions) and not manager.skipped
         assert all(plugin.version == versions[plugin.context.name] for plugin in manager.plugins)
-        assert set(manager.platforms) == {"huya", "douyu", "douyin", "twitch", "youtube"}
-        assert all(platform.room_input_hint for platform in manager.platforms.values())
-        assert manager.platforms['douyin'].room_input_hint == '抖音直播间链接'
-        assert '__ddmDouyinProfile' in manager.platforms['douyin'].profile_browser_init_script
-        assert manager._platform_owner["huya"] == "domestic_live"
-        assert manager._platform_owner["youtube"] == "global_live"
+        if not args.plugin:
+            assert set(manager.platforms) == {"huya", "douyu", "douyin", "twitch", "youtube"}
+            assert all(platform.room_input_hint for platform in manager.platforms.values())
+            assert manager.platforms['douyin'].room_input_hint == '抖音直播间链接'
+            assert '__ddmDouyinProfile' in manager.platforms['douyin'].profile_browser_init_script
+            assert manager._platform_owner["huya"] == "domestic_live"
+            assert manager._platform_owner["youtube"] == "global_live"
         assert {entry["id"] for entry in manager.catalog()} == set(versions)
         assert all(entry["name"] == display_names[entry["id"]] for entry in manager.catalog())
         assert all(entry["version"] == versions[entry["id"]] for entry in manager.catalog())
         manager.unload()
-    print("PASS: package integrity, source consistency, install without execution and five platforms")
+    scope = args.plugin or "all plugins and five platforms"
+    print(f"PASS: package integrity, source consistency, install without execution and load ({scope})")
 
 
 if __name__ == "__main__":

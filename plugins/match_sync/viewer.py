@@ -33,7 +33,8 @@ from .panels import ConsoleIconButton, MatchSettingsDialog, SettingsPanel, style
 from .replay import ReplayBar, ReplayTimeline
 from .regions import match_regions
 
-from .autocrop import FULL, available as camera_available, detect as detect_auto_crop, stable_change
+from .autocrop import (FULL, available as camera_available, detect as detect_auto_crop,
+                       inset_background, stable_change)
 from .pip import (CORNERS as PIP_CORNERS, DEFAULT_WIDTH, HANDLE, MAX_WIDTH, MIN_BOX, MIN_WIDTH,
                 clamp_box, clamp_crop, crop_pixels, fit, from_normalized, inset as pip_inset,
                 resize_keeping_aspect, to_normalized)
@@ -2656,7 +2657,7 @@ class Viewer(QDialog):
         live_clock = self.live_clock()
         was_replaying = self.replay.active
         if self.replay.seek(stamp, now, self.replay_histories()):
-            self._reset_tracking()
+            self._reset_tracking(keep_verified=True)
             if not was_replaying:
                 self._replay_live_anchor = live_clock - self.audio.correction
                 self._replay_live_updated = now
@@ -2997,8 +2998,7 @@ class Viewer(QDialog):
 
     def _start_row(self, row):
         if row.room_id == self.pip_room:
-            self._reset_tracking()
-            self.canvas.clear_pip()
+            self._reset_pip_stream(row)
         row.large_candidate = None
         row.paused = False
         row.sync_state = "准备缓存"
@@ -3108,14 +3108,14 @@ class Viewer(QDialog):
 
     def _reset(self, row, worker):
         if self._valid(row, worker):
-            if row.room_id == self.pip_room:
-                self._reset_tracking()
             row.large_candidate = None
             previous = getattr(row.decoder.history, 'previous', None)
             position = self.live_clock() + self.shifts().get(row.room_id, 0)
             if previous is not None and previous.frame_at(position) is not None:
                 row.reset_pending = True
                 return
+            if row.room_id == self.pip_room and row.track_camera:
+                self._reset_pip_stream(row)
             row.reset_pending = False
             row.needs_epoch_samples = row.user_confirmed
             row.was_isolated = True
@@ -3962,7 +3962,7 @@ class Viewer(QDialog):
         row = self.rows.get(self.pip_room)
         crop = tuple(row.pip_crop) if row is not None else (0.0, 0.0, 1.0, 1.0)
         self.canvas.pip_crop = crop
-        self.canvas.pip_waiting = bool(row and row.track_camera and crop == FULL)
+        self.canvas.pip_waiting = bool(row and row.track_camera and not self.track_verified)
         self.canvas.pip_rect = self.pip_rect
         self.canvas.pip_default = (self.pip_corner, self.pip_width)
 
@@ -4066,11 +4066,24 @@ class Viewer(QDialog):
             self.pip_source.blockSignals(False)
         self._read_pip()
 
-    def _reset_tracking(self):
+    def _reset_pip_stream(self, row):
+        self._reset_tracking()
+        self.canvas.clear_pip()
+        self._sync_pip_geometry()
+        self._camera_hint(row)
+
+    def _reset_tracking(self, *, keep_verified=False):
         self.track_token = object()
         self.track_frames = []
         self.track_key = self.track_pending = None
+        self.track_probe = None
         self.track_next = 0.
+        # A saved crop belongs to the room, but its validity belongs to this stream.
+        if not keep_verified:
+            self.track_verified = False
+            self.track_misses = 0
+            self.track_anchor = None
+            self.track_anchor_until = 0.
 
     def _track_changed(self, enabled):
         self._reset_tracking()
@@ -4086,7 +4099,7 @@ class Viewer(QDialog):
     def _camera_hint(self, row):
         if not row or not row.track_camera:
             self.pip_hint.setText("小窗可拖动，拖右下角缩放")
-        elif tuple(row.pip_crop) == FULL:
+        elif not self.track_verified:
             self.pip_hint.setText("正在识别摄像头…")
         else:
             self.pip_hint.setText("已框选 · 跟踪中")
@@ -4094,7 +4107,7 @@ class Viewer(QDialog):
     def _sample_camera(self, row):
         if self.replay.active or row.paused or self.canvas.pip_drag:
             if self.track_frames or self.track_pending or self.track_key is not None:
-                self._reset_tracking()
+                self._reset_tracking(keep_verified=True)
             return
         now = time.monotonic()
         if self.tracking_busy or now < self.track_next or self.canvas.pip_key == self.track_key:
@@ -4112,11 +4125,20 @@ class Viewer(QDialog):
         self.track_next = now + (12 if self.eco_mode else 6)
         self.tracking_busy = True
         token, results = self.track_token, self.results
+        # The same Douyu room can be addressed by its public alias or numeric ID.
+        # Its CS broadcasts also carry player cameras and a roster of portraits.
+        inset_only = row.room_id in {"douyu:6979222", "douyu:6657"}
+        # Limit background-only tracking. A stationary overlay may outlive the webcam.
+        if self.track_anchor is not None and now >= self.track_anchor_until:
+            self.track_anchor = None
+        anchor = self.track_anchor
+        self.track_probe = frames[-1] if inset_only else None
 
         def detect():
             try:
                 if camera_available():
-                    result = detect_auto_crop(frames, reference=reference)
+                    result = detect_auto_crop(frames, reference=reference,
+                                              inset_only=inset_only, anchor=anchor)
                 else:
                     result = "未找到识别模型，请手动框选"
             except Exception as error:
@@ -4132,28 +4154,43 @@ class Viewer(QDialog):
         if (token is not self.track_token or not row or not row.track_camera or not row.decoder
                 or row.paused or self.replay.active or self.canvas.pip_drag or not self.running):
             return
-        if isinstance(result, str):
+        error = result if isinstance(result, str) else None
+        if error is not None:
             self.track_pending = None
-            self.pip_hint.setText(result)
-            return
-        rect, self.track_pending = stable_change(row.pip_crop, self.track_pending, *result)
+            rect = None
+        else:
+            rect, self.track_pending = stable_change(row.pip_crop, self.track_pending, *result)
         if rect is not None:
             self._keep_pip_centre(row.pip_crop, rect)
             row.pip_crop = rect
             row.pip_rect = self.pip_rect
-            self._sync_pip_geometry()
-            self.canvas.pip_box = self.canvas._pip_box()
-            self.canvas.update()
             self.changed()
             self.say("已自动框选摄像头小窗", hold=3.)
+        # stable_change also returns no change for a strong match at the old
+        # position. This verifies the saved crop without rewriting it.
+        if (error is None and result[0] is not None and result[1] >= 2 / 3
+                and self.track_pending is None and tuple(row.pip_crop) != FULL):
+            self.track_verified = True
+            self.track_misses = 0
+            if self.track_probe is not None and (rect is not None or self.track_anchor is None):
+                crop = tuple(row.pip_crop)
+                self.track_anchor = crop, inset_background(self.track_probe, crop)
+                self.track_anchor_until = time.monotonic() + 20.
+        else:
+            self.track_misses += 1
+            if self.track_misses >= 2 or (self.track_probe is not None and self.track_pending is not None):
+                self.track_verified = False
+                self.track_anchor = None
+        self.track_probe = None
+        self._sync_pip_geometry()
+        self.canvas.pip_box = self.canvas._pip_box()
+        self.canvas.update()
         if self.track_pending is not None:
             self.track_next = time.monotonic() + .35
             self.pip_hint.setText("正在确认新位置…")
-        elif tuple(row.pip_crop) == FULL:
+        elif self.track_misses:
             self.track_next = time.monotonic() + 1.
-            self.pip_hint.setText("未找到摄像头，正在重试")
-        elif result[0] is None:
-            self.pip_hint.setText("暂未识别，保留原框")
+            self.pip_hint.setText(error or ("暂未识别，保留原框" if self.track_verified else "未找到摄像头，正在重试"))
         else:
             self._camera_hint(row)
 

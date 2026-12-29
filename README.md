@@ -1,8 +1,8 @@
 # DD监控室CE · 二路插件（分支修改版）
 
-这是 [DD 监控室 CE](https://github.com/Lanpropro/DD_Monitor_CE) 二路插件 `match_sync` 的**分支修改版**：基于原作者 `1.5` 修改，当前版本 `2.0r10`。
+这是 [DD 监控室 CE](https://github.com/Lanpropro/DD_Monitor_CE) 二路插件 `match_sync` 的**分支修改版**：基于原作者 `1.5` 修改，当前版本 `2.0r11`。
 
-本仓库只包含二路插件本体，不包含其他插件，也没有其他插件的下载入口。
+本仓库仅发布比赛二路同步修改版。其他插件请从[上游仓库](https://github.com/Lanpropro/DD_Monitor_Plugins/releases)获取。
 
 ## 超级大爆💥已对石家庄第一🐷做了特殊适配功能！！！
 <img width="344" height="270" alt="df1df0eef5499f33d4fc20086da0ab2c" src="https://github.com/user-attachments/assets/a14d0774-712c-42a6-9167-75d9c463b3e8" />
@@ -10,7 +10,7 @@
 
 ## 适用范围
 
-`2.0r9` 已适配 DD 监控室 CE v1.1.4。重启后在关注栏打开「功能中心」，搜索「比赛二路」，点击即可开启或关闭，也可以固定到侧栏。
+**2.0r11 已在 DD 监控室 CE 1.1.6 修订版 1 的 Windows 正式程序中验证。** 重启后打开关注栏的「功能中心」，搜索「比赛二路」。使用自动框选时请保留宿主自带的 OpenCV 和 YuNet 模型。
 
 `2.0r8` 新增按房间记忆画中画、自动重框、毫秒偏移显示、布局保存与恢复、重连提示和性能模式。详见[操作指南](plugins/match_sync/README.md)。
 
@@ -20,28 +20,28 @@
 
 ## 下载
 
-- 已发布版本：[本仓库 Releases](https://github.com/Sarff11/DD_Monitor_Plugins/releases)（最新公开版 `2.0.0`）
-- `2.0r1` 去掉画中画的自动框选、修好手动框选后小窗跳位（已发布）；`2.0r2` 重新加上「自动框选」；`2.0r7` 修好自动框选（取帧回退 + 提示不被覆盖 + 角上摄像头）以及 2.0r3/r2 里 `_status_says` 类归属错误导致的每帧异常，先在本地构建归档，实测确认后再发布，安装包为 `match_sync-2.0r7.zip`
+- [下载比赛二路同步 2.0r11](https://github.com/Sarff11/DD_Monitor_Plugins/releases/download/match-sync-v2.0r11/match_sync-2.0r11.zip) · [发布说明](https://github.com/Sarff11/DD_Monitor_Plugins/releases/tag/match-sync-v2.0r11)
+- 该版本已通过本机录播测试，尚未验证斗鱼实时直播。
 - 逐版本变化：[plugins/match_sync/CHANGELOG.md](plugins/match_sync/CHANGELOG.md)
 - 版本与发布规则：[docs/versioning.md](docs/versioning.md)、[docs/releases.md](docs/releases.md)
 
 | 插件 | ID | 版本 |
 | --- | --- | --- |
-| 比赛二路同步 | `match_sync` | 2.0r10 |
+| 比赛二路同步 | `match_sync` | 2.0r11 |
 
 ## 修改版做了什么
 
 - **画中画**：把二路解说的框选区域叠在主画面里，可拖动、拖右下角等比缩放，位置随设置保存；换裁剪比例时小窗原地变高变矮，不跳位
-- **自动框选摄像头**　勾选后自动识别副画面中的主播摄像头，只显示该区域，并在主播移动摄像头后自动更新。
+- **自动框选摄像头**　勾选后自动识别副画面中的主播摄像头，只显示该区域，并在主播移动摄像头后自动更新。斗鱼玩机器（6657）会优先查找贴边的完整摄像头小窗。
 - **每路画质**：下方控制台每一路单独换档，不必切主画面，换档只重启该路
 - **声道**：点按循环 原始 → 仅左 → 仅右，右键直接选，不依赖弹出菜单
 - **分隔条**：弹幕栏宽度跟随光标，双击恢复默认，拖动时不再回弹
 
 ## 安装
 
-1. 下载 `match_sync-2.0r10.zip`（实测确认后才会挂到 Releases；此前用本地归档的包）；GitHub 自动生成的 Source code ZIP 不能当作安装包
-2. 先在「设置 → 插件」删除旧的 `match_sync`（本体不支持同 ID 覆盖）
-3. 「装载插件…」选择该 ZIP，或把 ZIP 拖入插件页面
+1. 下载 [match_sync-2.0r11.zip](https://github.com/Sarff11/DD_Monitor_Plugins/releases/download/match-sync-v2.0r11/match_sync-2.0r11.zip)，选择带插件名的安装包。GitHub 自动生成的 Source code ZIP 无法直接安装。
+2. 若已安装同 ID 的比赛二路插件，先备份插件目录与设置，确认使用本修改版后再卸载旧版。
+3. 打开「设置 → 插件 → 装载插件」，选择下载的 ZIP。
 4. 勾选插件，点「保存并重启」
 
 手动复制时把 ZIP 里的 `match_sync/` 整个目录放进本体的 `plugins_user/` 也可以。
