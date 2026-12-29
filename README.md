@@ -55,6 +55,10 @@
 - [仓库目录](docs/repository-layout.md)
 - [发布记录](docs/releases/README.md)
 
+## 贡献者
+
+- [OpenAI Codex](https://openai.com/codex/) 协助实现[副路摄像头自动框选与跟踪](docs/releases/RELEASE-match-sync-v2.0r11.md)，并在 DD 监控室 CE 1.1.6 上验证插件入口和录播裁剪效果。
+
 ## 来源与许可
 
 派生自 [Lanpropro/DD_Monitor_Plugins](https://github.com/Lanpropro/DD_Monitor_Plugins) 中的 `match_sync`，原作者 [@Lanpropro](https://github.com/Lanpropro)；修改版维护 [@Sarff11](https://github.com/Sarff11)。
