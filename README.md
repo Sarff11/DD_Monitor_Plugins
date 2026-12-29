@@ -57,7 +57,7 @@
 
 ## 贡献者
 
-- [OpenAI Codex](https://openai.com/codex/) 协助实现[副路摄像头自动框选与跟踪](docs/releases/RELEASE-match-sync-v2.0r11.md)，并在 DD 监控室 CE 1.1.6 上验证插件入口和录播裁剪效果。
+- [OpenAI Codex](https://github.com/codex) 协助实现[副路摄像头自动框选与跟踪](docs/releases/RELEASE-match-sync-v2.0r11.md)，并在 DD 监控室 CE 1.1.6 上验证插件入口和录播裁剪效果。
 
 ## 来源与许可
 
