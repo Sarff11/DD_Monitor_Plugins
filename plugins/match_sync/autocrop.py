@@ -5,6 +5,11 @@ can fall back to OpenCV's Haar classifiers. No frames leave the process.
 """
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
+import logging
+import os
+import sys
 import threading
 from pathlib import Path
 
@@ -42,6 +47,76 @@ CASCADES = (
 
 _saved_cascades = None
 _model = None
+_logger = logging.getLogger(__name__)
+
+_REQUIRED_NATIVE_FUNCTIONS = (
+    "clamp",
+    "overlap",
+    "nearby",
+    "merge_boxes",
+    "seed",
+    "widen",
+    "edge_windows",
+    "inset_edge_windows",
+    "inset_region_check",
+    "region_mean_f32",
+    "border_score",
+    "stillness",
+    "snap",
+    "camera_edges",
+    "select_general_crop",
+)
+
+
+def _load_native():
+    """Load the optional ABI3 Rust extension located beside this module."""
+    here = Path(__file__).resolve().parent
+    names = ("_autocrop_rs.pyd",) if os.name == "nt" else ("_autocrop_rs.abi3.so", "_autocrop_rs.so")
+    path = None
+    for name in names:
+        candidate = here / name
+        if candidate.is_file():
+            path = candidate.resolve()
+            break
+    if path is None:
+        raise FileNotFoundError(f"{names[0]} not found in {here}")
+    resolved = str(path)
+    existing = sys.modules.get("_autocrop_rs")
+    if existing is not None:
+        existing_file = getattr(existing, "__file__", None)
+        if existing_file:
+            try:
+                if Path(existing_file).resolve() == path:
+                    return existing
+            except OSError:
+                pass
+    # Windows ExtensionFileLoader requires an absolute path and leaf name "_autocrop_rs"
+    # so Python resolves PyInit__autocrop_rs regardless of package context.
+    loader = importlib.machinery.ExtensionFileLoader("_autocrop_rs", resolved)
+    spec = importlib.util.spec_from_file_location("_autocrop_rs", resolved, loader=loader)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"failed to create import spec for {resolved}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    missing = [name for name in _REQUIRED_NATIVE_FUNCTIONS if not callable(getattr(module, name, None))]
+    if missing:
+        raise ImportError(f"missing native functions: {', '.join(missing)}")
+    sys.modules["_autocrop_rs"] = module
+    return module
+
+
+try:
+    _rs = _load_native()
+    BACKEND = "rust"
+    _fallback_reason = None
+except Exception as _exc:
+    _rs = None
+    BACKEND = "python"
+    _fallback_reason = str(_exc)
+    _logger.warning(
+        "match_sync.autocrop: native Rust extension unavailable (%s); falling back to Python implementation",
+        _exc,
+    )
 
 
 def _load_yunet():
@@ -116,7 +191,7 @@ def _detect(frames, faces=True, reference=None, inset_only=False, anchor=None):
     ``frames`` is a sequence of grayscale images of the same size. Two or three
     frames a fraction of a second apart are enough. A single frame is ignored.
     """
-    prepared = _prepare(frames)
+    prepared = _normalize_frames(frames) if _rs is not None else _prepare(frames)
     if not faces or len(prepared) < 2:
         # One frame cannot separate the talker from a face inside the game.
         return None, 0.0
@@ -140,6 +215,16 @@ def _detect(frames, faces=True, reference=None, inset_only=False, anchor=None):
     # A stray face inside the game picture turns up in one frame; the talker turns
     # up in every frame, so only the most persistent clusters are considered.
     steady = [cluster for cluster in clusters if cluster["frames"] == clusters[0]["frames"]]
+    if _rs is not None:
+        selected = _rs.select_general_crop(
+            prepared,
+            [tuple(float(value) for value in cluster["box"]) for cluster in steady],
+        )
+        if selected is None:
+            return None, 0.0
+        idx, rect = selected
+        confidence = min(1.0, float(steady[idx]["frames"]) / max(1.0, float(len(prepared))))
+        return rect, confidence
     motion = _motion(prepared)
     candidates = []
     for cluster in steady:
@@ -171,6 +256,8 @@ def _seams(image):
 
 def _edge_windows(gray, transpose):
     """Rank three-sided camera insets. Transpose to inspect the top and bottom."""
+    if _rs is not None:
+        return _rs.edge_windows(_normalize_gray(gray), bool(transpose))
     if transpose:
         gray = gray.T
     height, width = gray.shape
@@ -245,29 +332,44 @@ def _region(frame, rect):
     return np.s_[y:y + h, x:x + w]
 
 
+def _inset_background_crop(image):
+    small = cv2.resize(image.astype(np.float32, copy=False), (32, 18), interpolation=cv2.INTER_AREA)
+    return np.concatenate((small[:3].ravel(), small[3:, :5].ravel(), small[3:, -5:].ravel()))
+
+
 def inset_background(frame, rect):
     """Small border-only sample of a confirmed window. Never persisted."""
     image = frame[_region(frame, rect)]
-    small = cv2.resize(image.astype(np.float32), (32, 18), interpolation=cv2.INTER_AREA)
-    return np.concatenate((small[:3].ravel(), small[3:, :5].ravel(), small[3:, -5:].ravel()))
+    return _inset_background_crop(image)
 
 
 def _inset_confidence(frames, rect, reference, score):
     """Verify a single, persistent face inside the proposed window, not in a roster."""
-    region = _region(frames[-1], rect)
-    h, w = frames[-1][region].shape
-    if reference is not None and reference.shape == frames[-1].shape:
-        if np.abs(reference[region] - frames[-1][region]).mean() < 9:
+    last = frames[-1]
+    region = _region(last, rect)
+    h, w = last[region].shape
+    if _rs is not None:
+        ref = (_normalize_gray(reference)
+               if reference is not None and reference.shape == last.shape else None)
+        shared, too_white = _rs.inset_region_check(_normalize_gray(last), ref, rect)
+        if shared or too_white:
             return 0.
-    # Flat white graphics and cartoon badges can resemble faces at small sizes.
-    if np.mean(frames[-1][region] >= 237) > .36:
-        return 0.
+    else:
+        if reference is not None and reference.shape == last.shape:
+            if np.abs(reference[region] - last[region]).mean() < 9:
+                return 0.
+        # Flat white graphics and cartoon badges can resemble faces at small sizes.
+        if np.mean(last[region] >= 237) > .36:
+            return 0.
     # A small or partly obscured face is easier to find after upscaling the inset.
     # The relaxed threshold is restricted to well-defined, multi-frame windows.
     size = 320, round(320 * h / w)
     previous = []
     for index, frame in enumerate(frames):
-        crop = cv2.resize(frame[region].astype(np.uint8), size, interpolation=cv2.INTER_CUBIC)
+        crop_src = frame[region]
+        if crop_src.dtype != np.uint8:
+            crop_src = crop_src.astype(np.uint8)
+        crop = cv2.resize(crop_src, size, interpolation=cv2.INTER_CUBIC)
         boxes = [b for b in _faces(crop, threshold=.5 if score >= 31 else .68)
                  if b[3] >= size[1] * .14]
         if len(boxes) == 1:
@@ -283,17 +385,35 @@ def _inset_confidence(frames, rect, reference, score):
 
 
 def _detect_inset(frames, reference, anchor):
-    gray = np.mean(frames, axis=0)
-    windows = _edge_windows(gray, False) + _edge_windows(gray, True)
-    if anchor is not None:
-        saved, background = anchor
-        if any(_overlap(saved, rect) >= .82 for _, rect in windows):
-            # A head turn can hide the face without changing the frame or the room.
-            region = _region(gray, saved)
-            shared = (reference is not None and reference.shape == gray.shape and
-                      np.abs(reference[region] - frames[-1][region]).mean() < 9)
-            if not shared and np.mean(np.abs(inset_background(gray, saved) - background)) < 15:
-                return saved, 1.
+    if _rs is not None:
+        frames_rs = [_normalize_gray(frame) for frame in frames[-3:]]
+        windows = _rs.inset_edge_windows(frames_rs)
+        if anchor is not None:
+            saved, background = anchor
+            if any(_rs.overlap(saved, rect) >= .82 for _, rect in windows):
+                last = frames_rs[-1]
+                ref = (_normalize_gray(reference)
+                       if reference is not None and reference.shape == last.shape else None)
+                shared, _too_white = _rs.inset_region_check(last, ref, saved)
+                if not shared:
+                    crop_h, crop_w, buf = _rs.region_mean_f32(frames_rs, saved)
+                    crop = (np.frombuffer(buf, dtype=np.float32).reshape(crop_h, crop_w)
+                            if crop_h and crop_w else np.empty((crop_h, crop_w), dtype=np.float32))
+                    if np.mean(np.abs(_inset_background_crop(crop) - background)) < 15:
+                        return saved, 1.
+        frames = frames_rs
+    else:
+        gray = np.mean(frames, axis=0)
+        windows = _edge_windows(gray, False) + _edge_windows(gray, True)
+        if anchor is not None:
+            saved, background = anchor
+            if any(_overlap(saved, rect) >= .82 for _, rect in windows):
+                # A head turn can hide the face without changing the frame or the room.
+                region = _region(gray, saved)
+                shared = (reference is not None and reference.shape == gray.shape and
+                          np.abs(reference[region] - frames[-1][region]).mean() < 9)
+                if not shared and np.mean(np.abs(inset_background(gray, saved) - background)) < 15:
+                    return saved, 1.
     windows.sort(reverse=True)
     for score, rect in windows[:7]:
         if score < 22:
@@ -315,6 +435,8 @@ def _detect_inset(frames, reference, anchor):
 
 def _camera_edges(gray, rect):
     """Find long seams around the face, preferring the inside edge of a title strip."""
+    if _rs is not None:
+        return _rs.camera_edges(_normalize_gray(gray), rect)
     height, width = gray.shape
     x, y, w, h = rect
     left, right = round(x * width), round((x + w) * width)
@@ -364,6 +486,8 @@ def _stillness(motion, rect):
     """1.0 when the box barely changed while the rest of the picture did."""
     if motion is None:
         return 0.0
+    if _rs is not None:
+        return _rs.stillness(_normalize_gray(motion), rect)
     height, width = motion.shape[:2]
     x, y, w, h = rect
     x0 = max(0, min(width - 1, int(round(x * width))))
@@ -377,10 +501,39 @@ def _stillness(motion, rect):
 
 def _widen(rect, grow):
     """Grow a crop about its centre, so a slightly short box never cuts a head."""
+    if _rs is not None:
+        return _rs.widen(rect, float(grow))
     x, y, w, h = rect
     width = min(MAX_WIDTH, w * (1.0 + grow))
     height = min(MAX_HEIGHT, h * (1.0 + grow))
     return clamp((x - (width - w) / 2.0, y - (height - h) / 2.0, width, height))
+
+
+def _normalize_gray(frame):
+    array = np.asarray(frame)
+    if array.dtype == np.uint8 or (array.dtype == np.float32 and array.dtype.isnative):
+        return array
+    return array.astype(np.float32)
+
+
+def _normalize_frames(frames):
+    """Keep 2D same-shape uint8/float32 frames zero-copy for the Rust backend."""
+    prepared = []
+    for frame in frames or ():
+        if frame is None or not getattr(frame, "size", 0):
+            continue
+        array = np.asarray(frame)
+        if array.ndim == 3:
+            array = array.mean(axis=2).astype(np.float32)
+        elif array.dtype != np.uint8 and not (array.dtype == np.float32 and array.dtype.isnative):
+            array = array.astype(np.float32)
+        prepared.append(array)
+    if not prepared:
+        return []
+    if len({array.shape[:2] for array in prepared}) > 1:
+        smallest = min(prepared, key=lambda array: array.shape[0] * array.shape[1]).shape[:2]
+        prepared = [array[:smallest[0], :smallest[1]] for array in prepared]
+    return prepared[-5:]
 
 
 def _prepare(frames):
@@ -402,6 +555,8 @@ def _prepare(frames):
 
 def _nearby(first, second):
     """Same talker across frames even when the box jitters or grows."""
+    if _rs is not None:
+        return _rs.nearby(first, second)
     fx, fy, fw, fh = first
     sx, sy, sw, sh = second
     dx = (fx + fw / 2.0) - (sx + sw / 2.0)
@@ -440,7 +595,8 @@ def _faces(gray, *, threshold=.68):
     if detector:
         height, width = gray.shape[:2]
         detector.setInputSize((width, height))
-        _, boxes = detector.detect(cv2.cvtColor(gray.astype(np.uint8), cv2.COLOR_GRAY2BGR))
+        source = gray if gray.dtype == np.uint8 else gray.astype(np.uint8)
+        _, boxes = detector.detect(cv2.cvtColor(source, cv2.COLOR_GRAY2BGR))
         # Tiny fixed portraits in team lists are not commentator cameras.
         return [] if boxes is None else [tuple(map(float, box[:4])) for box in boxes
                                           if box[3] >= max(12, height * .043)
@@ -450,7 +606,7 @@ def _faces(gray, *, threshold=.68):
         return []
     height, width = gray.shape[:2]
     scale = max(1.0, width / DETECT_WIDTH)
-    source = np.clip(gray, 0, 255).astype(np.uint8)
+    source = gray if gray.dtype == np.uint8 else np.clip(gray, 0, 255).astype(np.uint8)
     if scale > 1.0:
         source = cv2.resize(source, (int(width / scale), int(height / scale)),
                             interpolation=cv2.INTER_AREA)
@@ -480,6 +636,8 @@ def _boost(source, factor):
 
 def _merge(boxes):
     """Drop duplicates coming from multiple cascades or scales."""
+    if _rs is not None:
+        return _rs.merge_boxes(list(boxes))
     merged = []
     for box in sorted(boxes, key=lambda item: item[2] * item[3], reverse=True):
         for kept in merged:
@@ -492,6 +650,8 @@ def _merge(boxes):
 
 def _seed(face, facing, aspect, width, height):
     """A window around the face, ``facing`` times its height and ``aspect`` wide."""
+    if _rs is not None:
+        return _rs.seed(face, float(facing), float(aspect), float(width), float(height))
     x, y, w, h = face
     if w <= 1 or h <= 1:
         return None
@@ -521,6 +681,8 @@ def _border_score(gray, rect):
     frame edge have no step to measure and are skipped, otherwise a box pushed
     into the corner would score zero just for touching the edge.
     """
+    if _rs is not None:
+        return _rs.border_score(_normalize_gray(gray), rect)
     height, width = gray.shape[:2]
     x, y, w, h = rect
     x0, y0 = int(round(x * width)), int(round(y * height))
@@ -560,6 +722,8 @@ def _edges(gray):
 
 def clamp(rect):
     """Keep a crop inside the frame and above the minimum useful size."""
+    if _rs is not None:
+        return _rs.clamp(rect)
     if rect is None:
         return FULL
     try:
@@ -583,6 +747,8 @@ def snap(gray, rect, tolerance=SNAP_TOLERANCE):
     """Nudge a crop onto the nearest strong content step on each side."""
     if rect is None:
         return None
+    if _rs is not None:
+        return _rs.snap(_normalize_gray(gray), rect, float(tolerance))
     height, width = np.asarray(gray).shape[:2]
     x, y, w, h = clamp(rect)
     x0, y0 = int(round(x * width)), int(round(y * height))
@@ -648,6 +814,8 @@ def _snap_edge(patch, centre, band, vertical):
 
 
 def _overlap(a, b):
+    if _rs is not None:
+        return _rs.overlap(a, b)
     ax, ay, aw, ah = a
     bx, by, bw, bh = b
     x1, y1 = max(ax, bx), max(ay, by)

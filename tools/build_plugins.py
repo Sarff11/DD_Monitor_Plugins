@@ -30,6 +30,9 @@ def build():
         with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as archive:
             for path in paths:
                 assert "__pycache__" not in path.parts and path.suffix != ".pyc"
+                assert path.suffix.lower() not in {".pdb", ".lib", ".exp", ".rs"} and \
+                    "target" not in {part.lower() for part in path.parts}, \
+                    f"Unexpected Rust build artifact in plugin package: {path}"
                 archive.write(ROOT / path, str(path.relative_to("plugins")).replace("\\", "/"))
             for name in ("LICENSE", "NOTICE.md"):
                 archive.write(ROOT / name, f"{plugin_id}/{name}")

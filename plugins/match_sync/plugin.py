@@ -216,6 +216,9 @@ class MatchSyncPlugin(api.Plugin):
                 self.button.deleteLater()
                 self.button = None
         context.log(f"比赛二路同步 {_version()} 已就绪；入口在{location}")
+        from . import autocrop
+        if autocrop._fallback_reason:
+            context.log(f"自动框选 Rust 加速未启用，已自动回退到 Python 实现：{autocrop._fallback_reason}")
 
     def on_event(self, event, payload):
         if event == api.EVENT_STREAM_RESOLVED:
