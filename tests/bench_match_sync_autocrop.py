@@ -1,12 +1,12 @@
-"""Benchmark harness for plugins/match_sync/autocrop.py.
+"""Paired benchmark harness for plugins/match_sync/autocrop.py (Python vs Rust A2).
 
-Measures uninstrumented detect() latency, CPU utilization, peak RSS, tracemalloc
-peak, hit counts on real match-camera clips plus synthetic 960x540 batches, and
-an instrumented exclusive-time breakdown separating pure Python/NumPy compute,
-cv2.resize, cv2.cvtColor, and YuNet inference.
+Measures uninstrumented detect() latency, speedup (Py/Rs), CPU utilization,
+CPU-ms/detect, peak RSS, tracemalloc peak, hit agreement on real match-camera
+clips plus synthetic 960x540 batches, and an instrumented exclusive-time
+breakdown separating compute, cv2.resize, cv2.cvtColor, and YuNet inference.
 
 Usage:
-    py -3.11 tests/bench_match_sync_autocrop.py --runs 3 --mode both
+    py -3.11 tests/bench_match_sync_autocrop.py --backend both --runs 5
 """
 from __future__ import annotations
 
@@ -197,7 +197,6 @@ def build_synthetic_batches(autocrop_mod) -> list[dict[str, Any]]:
 
     ref_frame = _picture((832, 208, 128, 72))
 
-    # General face-cam frame with moving background outside the camera box.
     gen_frames = []
     for k in range(3):
         f = _picture((600, 140, 240, 135), level=200, bg=30)
@@ -269,7 +268,6 @@ def summarize_ms(values: list[float]) -> dict[str, float]:
     if not values:
         return {"count": 0, "min": 0.0, "p50": 0.0, "mean": 0.0, "p95": 0.0, "max": 0.0}
     ordered = sorted(values)
-    # Linear interpolation percentile matching common benchmark conventions.
     pos = 0.95 * (len(ordered) - 1)
     lo = int(pos)
     hi = min(lo + 1, len(ordered) - 1)
@@ -294,87 +292,191 @@ def _call_detect(autocrop_mod, batch: dict[str, Any], inset_only: bool):
     )
 
 
-def run_uninstrumented(
-    autocrop_mod, batches: list[dict[str, Any]], inset_only: bool, runs: int
-) -> dict[str, Any]:
-    """Measure pure detect() wall time, CPU time, peak RSS, tracemalloc, and hit counts."""
-    # Warmup on one real batch and one synthetic batch.
-    real_first = next((b for b in batches if b["kind"] == "real"), batches[0])
-    syn_first = next((b for b in batches if b["kind"] == "synthetic"), batches[-1])
-    _call_detect(autocrop_mod, real_first, inset_only)
-    _call_detect(autocrop_mod, syn_first, inset_only)
+@contextlib.contextmanager
+def _select_backend(autocrop_mod, backend: str, saved_rs):
+    """Toggle autocrop._rs temporarily without losing the loaded native handle."""
+    prev_rs = getattr(autocrop_mod, "_rs", None)
+    prev_backend = getattr(autocrop_mod, "BACKEND", None)
+    try:
+        if backend == "python":
+            if hasattr(autocrop_mod, "_rs"):
+                autocrop_mod._rs = None
+            if hasattr(autocrop_mod, "BACKEND"):
+                autocrop_mod.BACKEND = "python"
+        elif backend == "rust":
+            if saved_rs is None:
+                raise RuntimeError("Rust backend (_autocrop_rs) is unavailable")
+            autocrop_mod._rs = saved_rs
+            if hasattr(autocrop_mod, "BACKEND"):
+                autocrop_mod.BACKEND = "rust"
+        else:
+            raise ValueError(f"Unknown backend: {backend}")
+        yield
+    finally:
+        if hasattr(autocrop_mod, "_rs"):
+            autocrop_mod._rs = prev_rs
+        if prev_backend is not None and hasattr(autocrop_mod, "BACKEND"):
+            autocrop_mod.BACKEND = prev_backend
 
-    all_ms: list[float] = []
-    real_ms: list[float] = []
-    syn_ms: list[float] = []
-    total_cpu_ms = 0.0
-    total_wall_ms = 0.0
-    real_hits = 0
-    real_total = 0
-    syn_hits = 0
-    syn_total = 0
-    per_batch_results: dict[str, dict[str, Any]] = {}
 
-    mem_before = memory_snapshot_mb()
-    for run_idx in range(runs):
-        for batch in batches:
-            cpu0 = time.process_time()
-            t0 = time.perf_counter()
-            rect, conf = _call_detect(autocrop_mod, batch, inset_only)
-            wall_ms = (time.perf_counter() - t0) * 1000.0
-            cpu_ms = (time.process_time() - cpu0) * 1000.0
-
-            all_ms.append(wall_ms)
-            total_wall_ms += wall_ms
-            total_cpu_ms += cpu_ms
-            if batch["kind"] == "real":
-                real_ms.append(wall_ms)
-            else:
-                syn_ms.append(wall_ms)
-
-            if run_idx == 0:
-                hit = rect is not None
-                if batch["kind"] == "real":
-                    real_total += 1
-                    real_hits += int(hit)
-                else:
-                    syn_total += 1
-                    syn_hits += int(hit)
-                per_batch_results[batch["name"]] = {
-                    "kind": batch["kind"],
-                    "hit": hit,
-                    "confidence": round(float(conf), 4),
-                    "rect": [round(float(v), 4) for v in rect] if rect is not None else None,
-                    "ms_runs": [],
-                }
-            per_batch_results[batch["name"]]["ms_runs"].append(round(wall_ms, 3))
-    mem_after = memory_snapshot_mb()
-
-    # Measure Python heap peak separately so tracemalloc never slows wall latency.
-    tracemalloc.start()
-    for batch in batches:
-        _call_detect(autocrop_mod, batch, inset_only)
-    _, tm_peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-
-    cpu_pct = (total_cpu_ms / total_wall_ms * 100.0) if total_wall_ms > 0 else 0.0
+def _empty_accum(backend: str, inset_only: bool, runs: int) -> dict[str, Any]:
     return {
+        "backend": backend,
         "runs": runs,
         "inset_only": inset_only,
-        "all_ms": summarize_ms(all_ms),
-        "real_ms": summarize_ms(real_ms),
-        "syn_ms": summarize_ms(syn_ms),
-        "total_wall_ms": total_wall_ms,
-        "total_cpu_ms": total_cpu_ms,
+        "all_ms": [],
+        "real_ms": [],
+        "syn_ms": [],
+        "total_cpu_ms": 0.0,
+        "total_wall_ms": 0.0,
+        "real_cpu_ms": 0.0,
+        "real_wall_ms": 0.0,
+        "real_hits": 0,
+        "real_total": 0,
+        "syn_hits": 0,
+        "syn_total": 0,
+        "per_batch": {},
+    }
+
+
+def _finalize_accum(acc: dict[str, Any], mem_before: dict[str, float], mem_after: dict[str, float], tm_peak_kb: float) -> dict[str, Any]:
+    all_n = len(acc["all_ms"]) or 1
+    real_n = len(acc["real_ms"]) or 1
+    cpu_pct = (acc["total_cpu_ms"] / acc["total_wall_ms"] * 100.0) if acc["total_wall_ms"] > 0 else 0.0
+    real_cpu_pct = (acc["real_cpu_ms"] / acc["real_wall_ms"] * 100.0) if acc["real_wall_ms"] > 0 else 0.0
+    return {
+        "backend": acc["backend"],
+        "runs": acc["runs"],
+        "inset_only": acc["inset_only"],
+        "all_ms": summarize_ms(acc["all_ms"]),
+        "real_ms": summarize_ms(acc["real_ms"]),
+        "syn_ms": summarize_ms(acc["syn_ms"]),
+        "total_wall_ms": acc["total_wall_ms"],
+        "total_cpu_ms": acc["total_cpu_ms"],
         "cpu_util_pct": cpu_pct,
+        "cpu_ms_per_detect": acc["total_cpu_ms"] / all_n,
+        "real_cpu_util_pct": real_cpu_pct,
+        "real_cpu_ms_per_detect": acc["real_cpu_ms"] / real_n,
         "mem_before": mem_before,
         "mem_after": mem_after,
-        "tracemalloc_peak_kb": tm_peak_bytes / 1024.0,
-        "real_hits": real_hits,
-        "real_total": real_total,
-        "syn_hits": syn_hits,
-        "syn_total": syn_total,
-        "per_batch": per_batch_results,
+        "tracemalloc_peak_kb": tm_peak_kb,
+        "real_hits": acc["real_hits"],
+        "real_total": acc["real_total"],
+        "syn_hits": acc["syn_hits"],
+        "syn_total": acc["syn_total"],
+        "per_batch": acc["per_batch"],
+    }
+
+
+def run_uninstrumented_paired(
+    autocrop_mod,
+    batches: list[dict[str, Any]],
+    inset_only: bool,
+    runs: int,
+    backends: list[str],
+    saved_rs,
+) -> dict[str, dict[str, Any]]:
+    """Measure paired interleaved warm runs across requested backends."""
+    real_first = next((b for b in batches if b["kind"] == "real"), batches[0])
+    syn_first = next((b for b in batches if b["kind"] == "synthetic"), batches[-1])
+    for name in backends:
+        with _select_backend(autocrop_mod, name, saved_rs):
+            _call_detect(autocrop_mod, real_first, inset_only)
+            _call_detect(autocrop_mod, syn_first, inset_only)
+
+    accums = {name: _empty_accum(name, inset_only, runs) for name in backends}
+    mem_before = memory_snapshot_mb()
+
+    for run_idx in range(runs):
+        # Alternate execution order across rounds to cancel thermal/frequency drift.
+        order = backends if (run_idx % 2 == 0) else list(reversed(backends))
+        for batch in batches:
+            for name in order:
+                acc = accums[name]
+                with _select_backend(autocrop_mod, name, saved_rs):
+                    cpu0 = time.process_time()
+                    t0 = time.perf_counter()
+                    rect, conf = _call_detect(autocrop_mod, batch, inset_only)
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    cpu_ms = (time.process_time() - cpu0) * 1000.0
+
+                acc["all_ms"].append(wall_ms)
+                acc["total_wall_ms"] += wall_ms
+                acc["total_cpu_ms"] += cpu_ms
+                if batch["kind"] == "real":
+                    acc["real_ms"].append(wall_ms)
+                    acc["real_wall_ms"] += wall_ms
+                    acc["real_cpu_ms"] += cpu_ms
+                else:
+                    acc["syn_ms"].append(wall_ms)
+
+                if run_idx == 0:
+                    hit = rect is not None
+                    if batch["kind"] == "real":
+                        acc["real_total"] += 1
+                        acc["real_hits"] += int(hit)
+                    else:
+                        acc["syn_total"] += 1
+                        acc["syn_hits"] += int(hit)
+                    acc["per_batch"][batch["name"]] = {
+                        "kind": batch["kind"],
+                        "hit": hit,
+                        "confidence": float(conf),
+                        "rect": [float(v) for v in rect] if rect is not None else None,
+                        "ms_runs": [],
+                    }
+                acc["per_batch"][batch["name"]]["ms_runs"].append(round(wall_ms, 3))
+
+    mem_after = memory_snapshot_mb()
+
+    # Separate tracemalloc pass so allocation tracking never slows latency numbers.
+    tm_peaks: dict[str, float] = {}
+    for name in backends:
+        with _select_backend(autocrop_mod, name, saved_rs):
+            tracemalloc.start()
+            for batch in batches:
+                _call_detect(autocrop_mod, batch, inset_only)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            tm_peaks[name] = peak_bytes / 1024.0
+
+    return {
+        name: _finalize_accum(accums[name], mem_before, mem_after, tm_peaks[name])
+        for name in backends
+    }
+
+
+def compare_outputs(py_res: dict[str, Any], rs_res: dict[str, Any]) -> dict[str, Any]:
+    total = 0
+    agree = 0
+    max_rect_diff = 0.0
+    max_conf_diff = 0.0
+    mismatches: list[str] = []
+    for name, p in py_res["per_batch"].items():
+        r = rs_res["per_batch"][name]
+        total += 1
+        if p["hit"] != r["hit"]:
+            mismatches.append(f"{name}: hit py={p['hit']} rs={r['hit']}")
+            continue
+        conf_diff = abs(p["confidence"] - r["confidence"])
+        max_conf_diff = max(max_conf_diff, conf_diff)
+        if p["rect"] is not None and r["rect"] is not None:
+            rect_diff = max(abs(a - b) for a, b in zip(p["rect"], r["rect"]))
+            max_rect_diff = max(max_rect_diff, rect_diff)
+            if rect_diff <= 0.005 and conf_diff <= 0.01:
+                agree += 1
+            else:
+                mismatches.append(f"{name}: rect_diff={rect_diff:.6f} conf_diff={conf_diff:.6f}")
+        elif conf_diff <= 0.01:
+            agree += 1
+        else:
+            mismatches.append(f"{name}: conf_diff={conf_diff:.6f}")
+    return {
+        "total": total,
+        "agree": agree,
+        "max_rect_diff": max_rect_diff,
+        "max_conf_diff": max_conf_diff,
+        "mismatches": mismatches,
     }
 
 
@@ -382,7 +484,7 @@ class _TimerState:
     """Exclusive-time call stack profiler (single-threaded inside _detector_lock)."""
 
     def __init__(self) -> None:
-        self.stack: list[list[Any]] = []  # [name, t0, child_elapsed]
+        self.stack: list[list[Any]] = []
         self.excl: dict[str, float] = defaultdict(float)
         self.incl: dict[str, float] = defaultdict(float)
         self.calls: dict[str, int] = defaultdict(int)
@@ -407,7 +509,6 @@ class _TimerState:
 
     def snapshot(self) -> dict[str, Any]:
         total = self.incl.get("detect_total", 0.0)
-        excl_sum = sum(self.excl.values())
         rows = {}
         for name in sorted(self.excl, key=lambda k: self.excl[k], reverse=True):
             rows[name] = {
@@ -416,7 +517,7 @@ class _TimerState:
                 "incl_ms": self.incl[name],
                 "pct_of_detect": (self.excl[name] / total * 100.0) if total > 0 else 0.0,
             }
-        return {"total_ms": total, "excl_sum_ms": excl_sum, "buckets": rows}
+        return {"total_ms": total, "excl_sum_ms": sum(self.excl.values()), "buckets": rows}
 
 
 class _TimedYuNet:
@@ -443,24 +544,42 @@ class _TimedCV2:
 
     def resize(self, *args, **kwargs):
         caller = self._timer.current_name() or "other"
-        bucket = f"cv2.resize[{caller}]"
-        with self._timer.span(bucket):
+        with self._timer.span(f"cv2.resize[{caller}]"):
             return self._inner.resize(*args, **kwargs)
 
     def cvtColor(self, *args, **kwargs):
         caller = self._timer.current_name() or "other"
-        bucket = f"cv2.cvtColor[{caller}]"
-        with self._timer.span(bucket):
+        with self._timer.span(f"cv2.cvtColor[{caller}]"):
             return self._inner.cvtColor(*args, **kwargs)
 
     def __getattr__(self, item):
         return getattr(self._inner, item)
 
 
+class _TimedRust:
+    """Thin proxy around _autocrop_rs to capture Rust-side wall time cleanly."""
+
+    def __init__(self, inner, timer: _TimerState) -> None:
+        self._inner = inner
+        self._timer = timer
+
+    def __getattr__(self, item):
+        attr = getattr(self._inner, item)
+        if not callable(attr):
+            return attr
+
+        def wrapped(*args, **kwargs):
+            with self._timer.span(f"rs.{item}"):
+                return attr(*args, **kwargs)
+
+        return wrapped
+
+
 @contextlib.contextmanager
 def _instrument_autocrop(autocrop_mod, timer: _TimerState):
     raw_cv2 = autocrop_mod.cv2
     raw_model = autocrop_mod._model
+    raw_rs = getattr(autocrop_mod, "_rs", None)
     wrapped_names = [
         "_prepare",
         "_edge_windows",
@@ -474,7 +593,7 @@ def _instrument_autocrop(autocrop_mod, timer: _TimerState):
         "snap",
         "_camera_edges",
     ]
-    originals = {name: getattr(autocrop_mod, name) for name in wrapped_names}
+    originals = {name: getattr(autocrop_mod, name) for name in wrapped_names if hasattr(autocrop_mod, name)}
 
     def make_edge_windows(fn):
         def wrapper(gray, transpose):
@@ -506,6 +625,8 @@ def _instrument_autocrop(autocrop_mod, timer: _TimerState):
         autocrop_mod.cv2 = _TimedCV2(raw_cv2, timer)
         if raw_model:
             autocrop_mod._model = _TimedYuNet(raw_model, timer)
+        if raw_rs is not None:
+            autocrop_mod._rs = _TimedRust(raw_rs, timer)
         for name, fn in originals.items():
             if name == "_edge_windows":
                 setattr(autocrop_mod, name, make_edge_windows(fn))
@@ -517,34 +638,34 @@ def _instrument_autocrop(autocrop_mod, timer: _TimerState):
     finally:
         autocrop_mod.cv2 = raw_cv2
         autocrop_mod._model = raw_model
+        if hasattr(autocrop_mod, "_rs"):
+            autocrop_mod._rs = raw_rs
         for name, fn in originals.items():
             setattr(autocrop_mod, name, fn)
 
 
 def _group_breakdown(snap: dict[str, Any], inset_only: bool) -> dict[str, float]:
-    """Aggregate exclusive buckets into YuNet vs cv2.resize vs cv2.cvtColor vs pure compute."""
     b = snap["buckets"]
     total = snap["total_ms"] or 1.0
     yunet_ms = sum(v["excl_ms"] for k, v in b.items() if k.startswith("yunet_"))
+    rs_ms = sum(v["excl_ms"] for k, v in b.items() if k.startswith("rs."))
     resize_inset_ms = b.get("cv2.resize[_inset_confidence]", {}).get("excl_ms", 0.0)
-    resize_bg_ms = b.get("cv2.resize[inset_background]", {}).get("excl_ms", 0.0)
     resize_all_ms = sum(v["excl_ms"] for k, v in b.items() if k.startswith("cv2.resize["))
     cvtcolor_ms = sum(v["excl_ms"] for k, v in b.items() if k.startswith("cv2.cvtColor["))
     faces_incl_ms = sum(v["incl_ms"] for k, v in b.items() if k.startswith("_faces["))
-    faces_self_ms = sum(v["excl_ms"] for k, v in b.items() if k.startswith("_faces["))
     pure_compute_ms = max(0.0, total - yunet_ms - resize_all_ms - cvtcolor_ms)
     return {
         "total_ms": total,
         "yunet_ms": yunet_ms,
         "yunet_pct": yunet_ms / total * 100.0,
+        "rust_ms": rs_ms,
+        "rust_pct": rs_ms / total * 100.0,
         "cvtcolor_ms": cvtcolor_ms,
         "cvtcolor_pct": cvtcolor_ms / total * 100.0,
-        "faces_self_ms": faces_self_ms,
         "faces_incl_ms": faces_incl_ms,
         "faces_incl_pct": faces_incl_ms / total * 100.0,
         "resize_inset_ms": resize_inset_ms,
         "resize_inset_pct": resize_inset_ms / total * 100.0,
-        "resize_bg_ms": resize_bg_ms,
         "resize_all_ms": resize_all_ms,
         "resize_all_pct": resize_all_ms / total * 100.0,
         "pure_compute_ms": pure_compute_ms,
@@ -554,54 +675,98 @@ def _group_breakdown(snap: dict[str, Any], inset_only: bool) -> dict[str, float]
 
 
 def run_instrumented(
-    autocrop_mod, batches: list[dict[str, Any]], inset_only: bool, runs: int
+    autocrop_mod,
+    batches: list[dict[str, Any]],
+    inset_only: bool,
+    runs: int,
+    backend: str,
+    saved_rs,
 ) -> dict[str, Any]:
     timer = _TimerState()
-    with _instrument_autocrop(autocrop_mod, timer):
-        for _ in range(runs):
-            for batch in batches:
-                with timer.span("detect_total"):
-                    _call_detect(autocrop_mod, batch, inset_only)
+    with _select_backend(autocrop_mod, backend, saved_rs):
+        with _instrument_autocrop(autocrop_mod, timer):
+            for _ in range(runs):
+                for batch in batches:
+                    with timer.span("detect_total"):
+                        _call_detect(autocrop_mod, batch, inset_only)
     snap = timer.snapshot()
     return {"snapshot": snap, "groups": _group_breakdown(snap, inset_only)}
 
 
-def _print_mode_report(label: str, uninst: dict[str, Any], inst_real: dict[str, Any], inst_all: dict[str, Any]) -> None:
-    print(f"\n=== {label} (inset_only={uninst['inset_only']}, runs={uninst['runs']}) ===")
-    for scope_name, stats in (("Real batches", uninst["real_ms"]), ("Synthetic", uninst["syn_ms"]), ("All batches", uninst["all_ms"])):
+def _print_mode_report(
+    label: str,
+    inset_only: bool,
+    uninst_by_backend: dict[str, dict[str, Any]],
+    inst_by_backend: dict[str, dict[str, Any]],
+    comparison: dict[str, Any] | None,
+) -> None:
+    print(f"\n=== {label} (inset_only={inset_only}) ===")
+    for name, u in uninst_by_backend.items():
+        print(f"  [{name}] runs={u['runs']}")
+        for scope_name, stats in (
+            ("Real", u["real_ms"]),
+            ("Synth", u["syn_ms"]),
+            ("All", u["all_ms"]),
+        ):
+            print(
+                f"    {scope_name:6s} n={stats['count']:3d} | "
+                f"p50={stats['p50']:6.2f} ms | mean={stats['mean']:6.2f} ms | "
+                f"p95={stats['p95']:6.2f} ms | min={stats['min']:6.2f} ms | max={stats['max']:6.2f} ms"
+            )
         print(
-            f"  {scope_name:12s} n={stats['count']:3d} | "
-            f"p50={stats['p50']:6.2f} ms | mean={stats['mean']:6.2f} ms | "
-            f"p95={stats['p95']:6.2f} ms | min={stats['min']:6.2f} ms | max={stats['max']:6.2f} ms"
+            f"    CPU(all): {u['cpu_util_pct']:5.1f}% ({u['cpu_ms_per_detect']:.2f} CPU-ms/detect) | "
+            f"CPU(real): {u['real_cpu_util_pct']:5.1f}% ({u['real_cpu_ms_per_detect']:.2f} CPU-ms/detect) | "
+            f"RSS: {u['mem_before']['rss_mb']:.1f}->{u['mem_after']['rss_mb']:.1f} MiB | "
+            f"PeakWSet: {u['mem_after']['peak_rss_mb']:.1f} MiB | "
+            f"tracemalloc: {u['tracemalloc_peak_kb']:.1f} KiB"
         )
-    print(
-        f"  CPU util: {uninst['cpu_util_pct']:5.1f}% "
-        f"(cpu={uninst['total_cpu_ms']:.1f}ms / wall={uninst['total_wall_ms']:.1f}ms) | "
-        f"RSS: {uninst['mem_before']['rss_mb']:.1f} -> {uninst['mem_after']['rss_mb']:.1f} MiB | "
-        f"PeakWSet: {uninst['mem_after']['peak_rss_mb']:.1f} MiB | "
-        f"tracemalloc peak: {uninst['tracemalloc_peak_kb']:.1f} KiB"
-    )
-    print(
-        f"  Hits: real={uninst['real_hits']}/{uninst['real_total']}, "
-        f"synthetic={uninst['syn_hits']}/{uninst['syn_total']}"
-    )
-
-    for tag, inst in (("Real-only instrumented breakdown", inst_real), ("All-batches instrumented breakdown", inst_all)):
-        g = inst["groups"]
-        print(f"  [{tag}] total={g['total_ms']:.1f} ms")
         print(
-            f"    Summary: pure_compute={g['pure_compute_pct']:5.1f}% ({g['pure_compute_ms']:.1f}ms) | "
+            f"    Hits: real={u['real_hits']}/{u['real_total']}, "
+            f"synth={u['syn_hits']}/{u['syn_total']}"
+        )
+
+    if "python" in uninst_by_backend and "rust" in uninst_by_backend:
+        py_u = uninst_by_backend["python"]
+        rs_u = uninst_by_backend["rust"]
+        for scope_key, scope_label in (("real_ms", "Real"), ("all_ms", "All")):
+            py_p50, rs_p50 = py_u[scope_key]["p50"], rs_u[scope_key]["p50"]
+            py_mean, rs_mean = py_u[scope_key]["mean"], rs_u[scope_key]["mean"]
+            sp_p50 = py_p50 / rs_p50 if rs_p50 > 0 else 0.0
+            sp_mean = py_mean / rs_mean if rs_mean > 0 else 0.0
+            pct_p50 = (rs_p50 / py_p50 * 100.0) if py_p50 > 0 else 0.0
+            pct_mean = (rs_mean / py_mean * 100.0) if py_mean > 0 else 0.0
+            print(
+                f"  [Speedup {scope_label}] p50: {py_p50:.2f} -> {rs_p50:.2f} ms "
+                f"({sp_p50:.2f}x, {pct_p50:.1f}% of Py) | "
+                f"mean: {py_mean:.2f} -> {rs_mean:.2f} ms "
+                f"({sp_mean:.2f}x, {pct_mean:.1f}% of Py)"
+            )
+        if comparison is not None:
+            print(
+                f"  [Parity] agree={comparison['agree']}/{comparison['total']} | "
+                f"max_rect_diff={comparison['max_rect_diff']:.6f} | "
+                f"max_conf_diff={comparison['max_conf_diff']:.6f}"
+            )
+            for item in comparison["mismatches"][:5]:
+                print(f"    MISMATCH: {item}")
+
+    for name, inst in inst_by_backend.items():
+        g = inst["groups"]
+        print(f"  [{name} real-only breakdown] total={g['total_ms']:.1f} ms")
+        print(
+            f"    compute={g['pure_compute_pct']:5.1f}% ({g['pure_compute_ms']:.1f}ms, "
+            f"rust={g['rust_pct']:5.1f}%/{g['rust_ms']:.1f}ms) | "
             f"yunet={g['yunet_pct']:5.1f}% ({g['yunet_ms']:.1f}ms) | "
             f"cvtColor={g['cvtcolor_pct']:5.1f}% ({g['cvtcolor_ms']:.1f}ms) | "
-            f"cv2.resize={g['resize_all_pct']:5.1f}% ({g['resize_all_ms']:.1f}ms, inset={g['resize_inset_pct']:.1f}%) | "
-            f"_faces(incl)={g['faces_incl_pct']:5.1f}% ({g['faces_incl_ms']:.1f}ms)"
+            f"resize={g['resize_all_pct']:5.1f}% ({g['resize_all_ms']:.1f}ms) | "
+            f"_faces(incl)={g['faces_incl_pct']:5.1f}%"
         )
         print(f"    {'bucket':34s} {'calls':>6s} {'excl_ms':>9s} {'pct':>7s} {'incl_ms':>9s}")
-        for name, row in inst["snapshot"]["buckets"].items():
-            if row["excl_ms"] < 0.01 and row["incl_ms"] < 0.01:
+        for bname, row in list(inst["snapshot"]["buckets"].items())[:14]:
+            if row["excl_ms"] < 0.05 and row["incl_ms"] < 0.05:
                 continue
             print(
-                f"    {name:34s} {row['calls']:6d} {row['excl_ms']:9.2f} "
+                f"    {bname:34s} {row['calls']:6d} {row['excl_ms']:9.2f} "
                 f"{row['pct_of_detect']:6.2f}% {row['incl_ms']:9.2f}"
             )
 
@@ -613,6 +778,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--runs", type=int, default=3, help="Warm measurement rounds over all batches.")
     parser.add_argument("--batches-per-clip", type=int, default=2, help="3-frame groups per mp4 clip.")
     parser.add_argument("--mode", choices=("inset", "general", "both"), default="both")
+    parser.add_argument("--backend", choices=("python", "rust", "both"), default="both")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path.")
     args = parser.parse_args(argv)
 
@@ -620,24 +786,30 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--runs must be >= 1")
 
     autocrop_mod = load_autocrop_module()
-    configure_yunet(autocrop_mod, args.yunet_model)
+    saved_rs = getattr(autocrop_mod, "_rs", None)
+    if args.backend in ("rust", "both") and saved_rs is None:
+        reason = getattr(autocrop_mod, "_fallback_reason", "native module missing")
+        raise SystemExit(f"ERROR: Rust backend requested (--backend {args.backend}) but unavailable: {reason}")
 
+    configure_yunet(autocrop_mod, args.yunet_model)
     real_batches = extract_real_batches(args.samples_dir, batches_per_clip=args.batches_per_clip)
     syn_batches = build_synthetic_batches(autocrop_mod)
     all_batches = real_batches + syn_batches
 
-    print(
-        f"Env: Python {platform.python_version()} | cv2 {cv2.__version__} | "
-        f"numpy {np.__version__} | psutil={'yes' if psutil else 'no'}"
-    )
-    print(f"Model: {args.yunet_model} ({args.yunet_model.stat().st_size} bytes)")
-    print(f"Batches: real={len(real_batches)} ({len({b['clip'] for b in real_batches})} clips), synthetic={len(syn_batches)}")
-
+    backends = ["python", "rust"] if args.backend == "both" else [args.backend]
     modes = []
     if args.mode in ("inset", "both"):
         modes.append(("inset", True))
     if args.mode in ("general", "both"):
         modes.append(("general", False))
+
+    print(
+        f"Env: Python {platform.python_version()} | cv2 {cv2.__version__} | "
+        f"numpy {np.__version__} | psutil={'yes' if psutil else 'no'} | "
+        f"backend_flag={args.backend} | native_loaded={saved_rs is not None}"
+    )
+    print(f"Model: {args.yunet_model} ({args.yunet_model.stat().st_size} bytes)")
+    print(f"Batches: real={len(real_batches)} ({len({b['clip'] for b in real_batches})} clips), synthetic={len(syn_batches)}")
 
     results: dict[str, Any] = {
         "env": {
@@ -647,23 +819,50 @@ def main(argv: list[str] | None = None) -> int:
             "psutil": bool(psutil),
             "platform": platform.platform(),
             "cpu_count": os.cpu_count(),
+            "cv2_num_threads": int(cv2.getNumThreads()),
+            "native_loaded": saved_rs is not None,
         },
         "model": {"path": str(args.yunet_model), "bytes": args.yunet_model.stat().st_size},
         "real_batches": len(real_batches),
         "synthetic_batches": len(syn_batches),
         "runs": args.runs,
+        "backend": args.backend,
         "modes": {},
     }
 
     for mode_name, inset_only in modes:
-        uninst = run_uninstrumented(autocrop_mod, all_batches, inset_only, args.runs)
-        inst_real = run_instrumented(autocrop_mod, real_batches, inset_only, args.runs)
-        inst_all = run_instrumented(autocrop_mod, all_batches, inset_only, args.runs)
-        _print_mode_report(mode_name, uninst, inst_real, inst_all)
+        uninst_by_backend = run_uninstrumented_paired(
+            autocrop_mod, all_batches, inset_only, args.runs, backends, saved_rs
+        )
+        inst_by_backend = {
+            name: run_instrumented(autocrop_mod, real_batches, inset_only, max(1, min(args.runs, 3)), name, saved_rs)
+            for name in backends
+        }
+        comparison = None
+        summary: dict[str, Any] = {}
+        if "python" in uninst_by_backend and "rust" in uninst_by_backend:
+            comparison = compare_outputs(uninst_by_backend["python"], uninst_by_backend["rust"])
+            py_u = uninst_by_backend["python"]
+            rs_u = uninst_by_backend["rust"]
+            for scope_key in ("real_ms", "all_ms"):
+                py_p50, rs_p50 = py_u[scope_key]["p50"], rs_u[scope_key]["p50"]
+                py_mean, rs_mean = py_u[scope_key]["mean"], rs_u[scope_key]["mean"]
+                summary[scope_key] = {
+                    "py_p50_ms": py_p50,
+                    "rs_p50_ms": rs_p50,
+                    "speedup_p50": (py_p50 / rs_p50) if rs_p50 > 0 else 0.0,
+                    "rs_pct_of_py_p50": (rs_p50 / py_p50 * 100.0) if py_p50 > 0 else 0.0,
+                    "py_mean_ms": py_mean,
+                    "rs_mean_ms": rs_mean,
+                    "speedup_mean": (py_mean / rs_mean) if rs_mean > 0 else 0.0,
+                    "rs_pct_of_py_mean": (rs_mean / py_mean * 100.0) if py_mean > 0 else 0.0,
+                }
+        _print_mode_report(mode_name, inset_only, uninst_by_backend, inst_by_backend, comparison)
         results["modes"][mode_name] = {
-            "uninstrumented": uninst,
-            "instrumented_real": inst_real,
-            "instrumented_all": inst_all,
+            "uninstrumented": uninst_by_backend,
+            "instrumented_real": inst_by_backend,
+            "comparison": comparison,
+            "speedup": summary,
         }
 
     if args.json_out is not None:
