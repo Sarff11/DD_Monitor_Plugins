@@ -40,14 +40,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item crates/match_sync_autocrop/target/release/_autocrop_rs.dll out/_autocrop_rs_tract.pyd -Force
 
+      - name: Show artifact sizes
+        if: always()
+        shell: pwsh
+        run: Get-ChildItem out -ErrorAction SilentlyContinue | Select-Object Name, Length
+
       - name: Smoke-import both .pyd variants in Python 3.12
         shell: pwsh
         run: |
           @"
-          import importlib.machinery, importlib.util, numpy as np
+          import importlib.machinery, importlib.util, os, sys, numpy as np
+
+          print('Python:', sys.version, 'NumPy:', np.__version__)
 
           def load(path):
-              loader = importlib.machinery.ExtensionFileLoader('_autocrop_rs', path)
+              abspath = os.path.abspath(path)
+              print('Loading:', abspath)
+              loader = importlib.machinery.ExtensionFileLoader('_autocrop_rs', abspath)
               spec = importlib.util.spec_from_loader('_autocrop_rs', loader)
               mod = importlib.util.module_from_spec(spec)
               loader.exec_module(mod)
@@ -63,15 +72,12 @@ jobs:
               print('OK', path, 'has_tract=', mod.has_tract())
           "@ | python -
 
-      - name: Show artifact sizes
-        shell: pwsh
-        run: Get-ChildItem out | Select-Object Name, Length
-
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: autocrop-rs-win64
           path: out/
-          if-no-files-found: error
+          if-no-files-found: warn
 
   check-linux:
     runs-on: ubuntu-latest
