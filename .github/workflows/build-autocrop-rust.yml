@@ -30,12 +30,14 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path out | Out-Null
           cargo build --release --manifest-path crates/match_sync_autocrop/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item crates/match_sync_autocrop/target/release/_autocrop_rs.dll out/_autocrop_rs_a2.pyd -Force
 
       - name: Build A1-tract (_autocrop_rs_tract.pyd)
         shell: pwsh
         run: |
           cargo build --release --manifest-path crates/match_sync_autocrop/Cargo.toml --features yunet-tract
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item crates/match_sync_autocrop/target/release/_autocrop_rs.dll out/_autocrop_rs_tract.pyd -Force
 
       - name: Smoke-import both .pyd variants in Python 3.12

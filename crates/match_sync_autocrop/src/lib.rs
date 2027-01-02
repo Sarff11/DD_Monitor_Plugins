@@ -124,14 +124,16 @@ fn acquire_gray_2d(obj: &Bound<'_, PyAny>) -> PyResult<(BufferGuard, usize, usiz
             return Err(PyValueError::new_err("expected a 2D grayscale image"));
         }
         let shape = buf.shape();
-        return Ok((BufferGuard::F32(buf), shape[0], shape[1]));
+        let (h, w) = (shape[0], shape[1]);
+        return Ok((BufferGuard::F32(buf), h, w));
     }
     if let Ok(buf) = PyBuffer::<u8>::get(obj) {
         if buf.dimensions() != 2 {
             return Err(PyValueError::new_err("expected a 2D grayscale image"));
         }
         let shape = buf.shape();
-        return Ok((BufferGuard::U8(buf), shape[0], shape[1]));
+        let (h, w) = (shape[0], shape[1]);
+        return Ok((BufferGuard::U8(buf), h, w));
     }
     Err(PyTypeError::new_err(
         "expected a 2D float32 or uint8 buffer",
