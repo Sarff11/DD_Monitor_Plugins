@@ -10,12 +10,10 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["extension-module"]
-extension-module = ["pyo3/extension-module"]
-yunet-tract = ["dep:tract-onnx"]
+extension-module = ["dep:pyo3", "pyo3/extension-module"]
 
 [dependencies]
-pyo3 = { version = "0.30", features = ["abi3-py311", "generate-import-lib"] }
-tract-onnx = { version = "0.23", optional = true, default-features = false }
+pyo3 = { version = "0.30", optional = true, features = ["abi3-py311", "generate-import-lib"] }
 
 [profile.release]
 opt-level = 3
