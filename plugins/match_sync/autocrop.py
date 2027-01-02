@@ -5,11 +5,13 @@ can fall back to OpenCV's Haar classifiers. No frames leave the process.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import logging
 import os
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
@@ -80,9 +82,40 @@ def _load_native():
             break
     if path is None:
         raise FileNotFoundError(f"{names[0]} not found in {here}")
-    resolved = str(path)
+    load_path = path
+    digest = None
     existing = sys.modules.get("_autocrop_rs")
-    if existing is not None:
+    if os.name == "nt":
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()[:16]
+        if existing is not None and getattr(existing, "_autocrop_rs_sha256", None) == digest:
+            return existing
+        # Shadow-copy to a content-addressed temp file so Windows DLL mapping never
+        # locks the plugin directory during temp cleanup, uninstall, or upgrade.
+        try:
+            cache_dir = Path(tempfile.gettempdir()) / "match_sync_autocrop_native" / digest
+            cached = cache_dir / path.name
+            if not (cached.is_file() and cached.stat().st_size == len(raw)):
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                tmp_file = cache_dir / f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                try:
+                    tmp_file.write_bytes(raw)
+                    try:
+                        os.replace(tmp_file, cached)
+                    except (PermissionError, FileExistsError):
+                        if not (cached.is_file() and cached.stat().st_size == len(raw)):
+                            raise
+                finally:
+                    try:
+                        if tmp_file.exists():
+                            tmp_file.unlink()
+                    except OSError:
+                        pass
+            if cached.is_file() and cached.stat().st_size == len(raw):
+                load_path = cached.resolve()
+        except OSError:
+            load_path = path
+    elif existing is not None:
         existing_file = getattr(existing, "__file__", None)
         if existing_file:
             try:
@@ -90,6 +123,7 @@ def _load_native():
                     return existing
             except OSError:
                 pass
+    resolved = str(load_path)
     # Windows ExtensionFileLoader requires an absolute path and leaf name "_autocrop_rs"
     # so Python resolves PyInit__autocrop_rs regardless of package context.
     loader = importlib.machinery.ExtensionFileLoader("_autocrop_rs", resolved)
@@ -101,6 +135,8 @@ def _load_native():
     missing = [name for name in _REQUIRED_NATIVE_FUNCTIONS if not callable(getattr(module, name, None))]
     if missing:
         raise ImportError(f"missing native functions: {', '.join(missing)}")
+    if digest is not None:
+        module._autocrop_rs_sha256 = digest
     sys.modules["_autocrop_rs"] = module
     return module
 
