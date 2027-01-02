@@ -1,0 +1,89 @@
+name: build-autocrop-rust
+
+on:
+  push:
+    branches:
+      - feat/autocrop-rust
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/match_sync_autocrop -> target"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install numpy for smoke test
+        run: python -m pip install --upgrade numpy
+
+      - name: Build A2-only (_autocrop_rs_a2.pyd)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          cargo build --release --manifest-path crates/match_sync_autocrop/Cargo.toml
+          Copy-Item crates/match_sync_autocrop/target/release/_autocrop_rs.dll out/_autocrop_rs_a2.pyd -Force
+
+      - name: Build A1-tract (_autocrop_rs_tract.pyd)
+        shell: pwsh
+        run: |
+          cargo build --release --manifest-path crates/match_sync_autocrop/Cargo.toml --features yunet-tract
+          Copy-Item crates/match_sync_autocrop/target/release/_autocrop_rs.dll out/_autocrop_rs_tract.pyd -Force
+
+      - name: Smoke-import both .pyd variants in Python 3.12
+        shell: pwsh
+        run: |
+          @"
+          import importlib.machinery, importlib.util, numpy as np
+
+          def load(path):
+              loader = importlib.machinery.ExtensionFileLoader('_autocrop_rs', path)
+              spec = importlib.util.spec_from_loader('_autocrop_rs', loader)
+              mod = importlib.util.module_from_spec(spec)
+              loader.exec_module(mod)
+              return mod
+
+          img = np.zeros((540, 960), dtype=np.float32)
+          for path, expect_tract in (('out/_autocrop_rs_a2.pyd', False), ('out/_autocrop_rs_tract.pyd', True)):
+              mod = load(path)
+              assert mod.clamp((0.2, 0.2, 0.01, 0.01)) == (0.2, 0.2, 0.12, 0.10)
+              assert mod.overlap((0.0, 0.0, 1.0, 1.0), (0.0, 0.0, 0.5, 0.5)) == 0.25
+              assert mod.edge_windows(img, False) == []
+              assert mod.has_tract() is expect_tract, (path, mod.has_tract(), expect_tract)
+              print('OK', path, 'has_tract=', mod.has_tract())
+          "@ | python -
+
+      - name: Show artifact sizes
+        shell: pwsh
+        run: Get-ChildItem out | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autocrop-rs-win64
+          path: out/
+          if-no-files-found: error
+
+  check-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/match_sync_autocrop -> target"
+
+      - name: Build default (A2)
+        run: cargo build --manifest-path crates/match_sync_autocrop/Cargo.toml
+
+      - name: Build with yunet-tract
+        run: cargo build --manifest-path crates/match_sync_autocrop/Cargo.toml --features yunet-tract
